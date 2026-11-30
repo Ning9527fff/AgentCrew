@@ -8,6 +8,546 @@ import type { Project } from "../projects/api";
 
 export type ChatSession = GroupSession | PrivateSession | ProjectSession;
 
+const DEFAULT_VISIBLE_GROUP_SESSIONS = 4;
+
+export function isGroupSessionRunning(status?: string | null): boolean {
+  return !!status && ["starting", "running", "cancelling", "cancel_requested", "stopping"].includes(status);
+}
+
+export function isGroupSessionWaiting(status?: string | null): boolean {
+  return !!status && ["waiting_approval", "blocked", "awaiting_review", "paused"].includes(status);
+}
+
+export function isGroupSessionActive(status?: string | null): boolean {
+  return isGroupSessionRunning(status) || isGroupSessionWaiting(status);
+}
+
+function groupSessionWaitingLabel(status?: string | null): string {
+  if (status === "paused") return "已暂停";
+  if (status === "awaiting_review") return "待验收";
+  return "待处理";
+}
+
+function groupSessionStatusRank(status?: string | null): number {
+  if (isGroupSessionRunning(status)) return 2;
+  if (isGroupSessionWaiting(status)) return 1;
+  return 0;
+}
+
+type GroupTreeMenuState =
+  | { kind: "group"; groupId: string; top: number; left: number }
+  | { kind: "session"; groupId: string; sessionId: string; top: number; left: number };
+
+export function GroupTreeList({
+  groups,
+  projects,
+  sessionsByGroup,
+  loadingByGroup,
+  selectedGroupId,
+  selectedSessionId,
+  isDraft = false,
+  draftGroupId,
+  expandedGroups,
+  showAllByGroup,
+  query,
+  onlyRunning,
+  showArchived,
+  saving,
+  onToggleExpand,
+  onToggleShowAll,
+  onSelectGroup,
+  onSelectSession,
+  onCreateSession,
+  onRenameSession,
+  onArchiveSession,
+  onDeleteSession,
+  onSettings,
+  onDeleteGroup,
+}: {
+  groups: Group[];
+  projects: Project[];
+  sessionsByGroup: Record<string, GroupSession[]>;
+  loadingByGroup: Record<string, boolean>;
+  selectedGroupId?: string;
+  selectedSessionId?: string;
+  isDraft?: boolean;
+  draftGroupId?: string;
+  expandedGroups: Record<string, boolean>;
+  showAllByGroup: Record<string, boolean>;
+  query: string;
+  onlyRunning: boolean;
+  showArchived: boolean;
+  saving: boolean;
+  onToggleExpand: (groupId: string) => void;
+  onToggleShowAll: (groupId: string) => void;
+  onSelectGroup: (groupId: string) => void;
+  onSelectSession: (groupId: string, session: GroupSession) => void;
+  onCreateSession: (groupId: string) => void;
+  onRenameSession: (session: GroupSession, nextName: string) => Promise<void>;
+  onArchiveSession: (session: GroupSession) => void;
+  onDeleteSession: (session: GroupSession) => void;
+  onSettings: (group: Group) => void;
+  onDeleteGroup: (group: Group) => void;
+}) {
+  const [menu, setMenu] = useState<GroupTreeMenuState | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState("");
+  const [editingSaving, setEditingSaving] = useState(false);
+  const editingInputRef = useRef<HTMLInputElement>(null);
+  const committingRenameRef = useRef(false);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(null);
+    const click = (e: MouseEvent) => {
+      if (!menuRef.current?.contains(e.target as Node) && !(e.target as Element).closest?.(".project-tree-menu-btn")) {
+        close();
+      }
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        close();
+        menuTriggerRef.current?.focus();
+      }
+    };
+    menuRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    document.addEventListener("click", click);
+    document.addEventListener("keydown", key);
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      document.removeEventListener("click", click);
+      document.removeEventListener("keydown", key);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [menu]);
+
+  useEffect(() => {
+    if (!editingSessionId) return;
+    const frame = requestAnimationFrame(() => {
+      editingInputRef.current?.focus();
+      editingInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editingSessionId]);
+
+  function startInlineRename(session: GroupSession) {
+    setMenu(null);
+    committingRenameRef.current = false;
+    setEditingSessionId(session.id);
+    setEditingName(session.name);
+  }
+
+  function cancelInlineRename() {
+    committingRenameRef.current = false;
+    setEditingSessionId(null);
+    setEditingName("");
+  }
+
+  async function commitInlineRename(session: GroupSession) {
+    if (committingRenameRef.current) return;
+    const trimmed = editingName.trim();
+    if (!trimmed || trimmed === session.name) {
+      cancelInlineRename();
+      return;
+    }
+    committingRenameRef.current = true;
+    setEditingSaving(true);
+    try {
+      await onRenameSession(session, trimmed);
+      setEditingSessionId(null);
+      setEditingName("");
+    } catch {
+      requestAnimationFrame(() => editingInputRef.current?.focus());
+    } finally {
+      committingRenameRef.current = false;
+      setEditingSaving(false);
+    }
+  }
+
+  function renderMenus() {
+    if (!menu) return null;
+    if (menu.kind === "group") {
+      const grp = groups.find(g => g.id === menu.groupId);
+      if (!grp) return null;
+      return createPortal(
+        <div
+          className="session-actions session-row-actions"
+          ref={menuRef}
+          style={{ top: menu.top, left: menu.left }}
+          aria-label="群操作"
+        >
+          <button onClick={() => { setMenu(null); onSettings(grp); }}>群设置</button>
+          <hr />
+          <button className="destructive-action" onClick={() => { setMenu(null); onDeleteGroup(grp); }}>删除群</button>
+        </div>,
+        document.body,
+      );
+    }
+
+    const sessionList = sessionsByGroup[menu.groupId] ?? [];
+    const sess = sessionList.find(s => s.id === menu.sessionId);
+    if (!sess) return null;
+    const busy = isGroupSessionActive(sess.status);
+    return createPortal(
+      <div
+        className="session-actions session-row-actions"
+        ref={menuRef}
+        style={{ top: menu.top, left: menu.left }}
+        aria-label="会话操作"
+      >
+        <button disabled={saving} onClick={() => startInlineRename(sess)}>重命名</button>
+        <button
+          disabled={saving || busy}
+          title={busy ? "请先完成或停止任务" : undefined}
+          onClick={() => { setMenu(null); onArchiveSession(sess); }}
+        >
+          {sess.archived ? "恢复会话" : "归档会话"}
+        </button>
+        <hr />
+        <button
+          className="destructive-action"
+          disabled={saving || busy}
+          title={busy ? "请先完成或停止任务" : undefined}
+          onClick={() => { setMenu(null); onDeleteSession(sess); }}
+        >
+          删除会话
+        </button>
+      </div>,
+      document.body,
+    );
+  }
+
+  const normalizedQuery = query.trim().toLowerCase();
+
+  if (showArchived) {
+    const archivedEntries = groups.flatMap(group =>
+      (sessionsByGroup[group.id] ?? [])
+        .filter(s => s.archived)
+        .filter(s =>
+          !normalizedQuery ||
+          s.name.toLowerCase().includes(normalizedQuery) ||
+          (s.preview ?? "").toLowerCase().includes(normalizedQuery) ||
+          group.name.toLowerCase().includes(normalizedQuery),
+        )
+        .map(session => ({ group, session })),
+    );
+
+    return (
+      <div className="project-tree-archived">
+        {archivedEntries.length === 0 ? (
+          <p className="project-tree-empty">{normalizedQuery ? "没有找到匹配的归档会话" : "还没有已归档的群聊会话"}</p>
+        ) : (
+          archivedEntries.map(({ group, session }) => {
+            const isSelected = !isDraft && selectedGroupId === group.id && selectedSessionId === session.id;
+            return (
+              <div className={`project-tree-session ${isSelected ? "active" : ""}`} key={session.id}>
+                <button
+                  type="button"
+                  className="project-tree-session-btn"
+                  aria-pressed={isSelected}
+                  onClick={() => onSelectSession(group.id, session)}
+                >
+                  <span className="project-tree-session-copy">
+                    <strong title={session.name}>{session.name}</strong>
+                    <small>{group.name}</small>
+                  </span>
+                  <time>{time(session.updated_at ?? session.created_at)}</time>
+                </button>
+                <button
+                  type="button"
+                  className="project-tree-menu-btn"
+                  aria-label={`${session.name}的操作`}
+                  disabled={saving}
+                  onClick={e => {
+                    menuTriggerRef.current = e.currentTarget;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setMenu(
+                      menu?.kind === "session" && menu.sessionId === session.id
+                        ? null
+                        : {
+                            kind: "session",
+                            groupId: group.id,
+                            sessionId: session.id,
+                            top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 160)),
+                            left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)),
+                          },
+                    );
+                  }}
+                >
+                  <Icon name="more" size={14} />
+                </button>
+              </div>
+            );
+          })
+        )}
+        {renderMenus()}
+      </div>
+    );
+  }
+
+  const visibleGroups = groups
+    .map(group => {
+      const allNonArchived = (sessionsByGroup[group.id] ?? []).filter(s => !s.archived);
+      const runningCount = allNonArchived.filter(s => isGroupSessionRunning(s.status)).length;
+      const waitingCount = allNonArchived.filter(s => isGroupSessionWaiting(s.status)).length;
+      const projectName = projects.find(p => p.id === group.project_id)?.name ?? "";
+      const groupMatchesQuery =
+        !normalizedQuery ||
+        group.name.toLowerCase().includes(normalizedQuery) ||
+        projectName.toLowerCase().includes(normalizedQuery);
+      const matchingSessions = allNonArchived
+        .filter(s => {
+          if (onlyRunning && !isGroupSessionActive(s.status)) return false;
+          if (!normalizedQuery) return true;
+          if (groupMatchesQuery) return true;
+          return s.name.toLowerCase().includes(normalizedQuery) || (s.preview ?? "").toLowerCase().includes(normalizedQuery);
+        })
+        .sort((a, b) => {
+          const rankDiff = groupSessionStatusRank(b.status) - groupSessionStatusRank(a.status);
+          if (rankDiff !== 0) return rankDiff;
+          return 0;
+        });
+
+      return { group, projectName, allNonArchived, matchingSessions, runningCount, waitingCount, groupMatchesQuery };
+    })
+    .filter(({ matchingSessions, groupMatchesQuery }) => {
+      if (onlyRunning) return matchingSessions.length > 0;
+      if (normalizedQuery) return groupMatchesQuery || matchingSessions.length > 0;
+      return true;
+    });
+
+  return (
+    <div className="project-tree">
+      {visibleGroups.map(({ group, projectName, allNonArchived, matchingSessions, runningCount, waitingCount }) => {
+        const isExpanded = Boolean(expandedGroups[group.id]) || !!normalizedQuery || onlyRunning;
+        const isGroupSelected = selectedGroupId === group.id;
+        const isGroupLoading = !!loadingByGroup[group.id] && !(group.id in sessionsByGroup);
+        const showDraftRow = isDraft && draftGroupId === group.id && !normalizedQuery && !onlyRunning;
+        const showAll = Boolean(showAllByGroup[group.id]) || !!normalizedQuery || onlyRunning;
+        const visibleSessions = showAll ? matchingSessions : matchingSessions.slice(0, DEFAULT_VISIBLE_GROUP_SESSIONS);
+        const hiddenCount = matchingSessions.length - visibleSessions.length;
+        const countLabel = group.id in sessionsByGroup ? allNonArchived.length : (group.session_count ?? 1);
+
+        return (
+          <div className={`project-tree-node ${isExpanded ? "is-expanded" : ""}`} key={group.id}>
+            <div className={`project-tree-header ${isGroupSelected && !isExpanded ? "selected" : ""}`}>
+              <button
+                type="button"
+                className="project-tree-toggle"
+                aria-expanded={isExpanded}
+                title={projectName ? `${group.name} · 关联项目 ${projectName}` : group.name}
+                onClick={() => {
+                  const willExpand = !expandedGroups[group.id];
+                  onToggleExpand(group.id);
+                  if (willExpand && selectedGroupId !== group.id) {
+                    onSelectGroup(group.id);
+                  }
+                }}
+              >
+                <span className="project-tree-chevron">
+                  <Icon name={isExpanded ? "down" : "right"} size={13} />
+                </span>
+                <span className="project-tree-folder">
+                  <Icon name="group" size={15} />
+                </span>
+                <span className="project-tree-name">{group.name}</span>
+                {!isExpanded && runningCount > 0 && (
+                  <span className="project-status-dot is-running" title={`${runningCount} 个任务执行中`} />
+                )}
+                {!isExpanded && runningCount === 0 && waitingCount > 0 && (
+                  <span className="project-status-dot is-waiting" title={`${waitingCount} 个任务待处理`} />
+                )}
+              </button>
+              <div className="project-tree-header-actions">
+                <span className="project-tree-count">{countLabel}</span>
+                <button
+                  type="button"
+                  className="project-tree-add-btn"
+                  title={`在「${group.name}」新建会话`}
+                  aria-label={`在 ${group.name} 新建会话`}
+                  onClick={() => onCreateSession(group.id)}
+                >
+                  <Icon name="plus" size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="project-tree-menu-btn"
+                  title="群操作"
+                  aria-label={`${group.name}的群操作`}
+                  aria-expanded={menu?.kind === "group" && menu.groupId === group.id}
+                  onClick={e => {
+                    menuTriggerRef.current = e.currentTarget;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setMenu(
+                      menu?.kind === "group" && menu.groupId === group.id
+                        ? null
+                        : {
+                            kind: "group",
+                            groupId: group.id,
+                            top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 120)),
+                            left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)),
+                          },
+                    );
+                  }}
+                >
+                  <Icon name="more" size={14} />
+                </button>
+              </div>
+            </div>
+
+            {isExpanded && (
+              <div className="project-tree-children">
+                {showDraftRow && (
+                  <div className="project-tree-session active is-draft" aria-current="page">
+                    <div className="project-tree-session-btn">
+                      <span className="project-tree-session-icon"><Icon name="plus" size={13} /></span>
+                      <span className="project-tree-session-copy">
+                        <strong>新会话</strong>
+                        <small>发送首条消息后自动命名</small>
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {isGroupLoading ? (
+                  <p className="project-tree-loading" role="status">正在读取会话…</p>
+                ) : visibleSessions.length === 0 && !showDraftRow ? (
+                  <p className="project-tree-empty">{normalizedQuery ? "无匹配会话" : "暂无会话"}</p>
+                ) : (
+                  visibleSessions.map(session => {
+                    const isSelected = !isDraft && isGroupSelected && selectedSessionId === session.id;
+                    const isEditing = editingSessionId === session.id;
+                    const isRunning = isGroupSessionRunning(session.status);
+                    const isWaiting = isGroupSessionWaiting(session.status);
+
+                    return (
+                      <div
+                        className={`project-tree-session ${isSelected ? "active" : ""} ${isRunning ? "is-running" : isWaiting ? "is-waiting" : ""}`}
+                        key={session.id}
+                      >
+                        {isEditing ? (
+                          <div className="project-tree-session-btn is-editing">
+                            <input
+                              ref={editingInputRef}
+                              className="session-inline-input"
+                              aria-label="重命名会话"
+                              maxLength={40}
+                              value={editingName}
+                              disabled={editingSaving}
+                              onChange={e => setEditingName(e.target.value)}
+                              onBlur={() => { if (!editingSaving) void commitInlineRename(session); }}
+                              onKeyDown={e => {
+                                if (e.nativeEvent.isComposing) return;
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void commitInlineRename(session);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  cancelInlineRename();
+                                }
+                              }}
+                            />
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="project-tree-session-btn"
+                            aria-pressed={isSelected}
+                            onClick={() => {
+                              setMenu(null);
+                              onSelectSession(group.id, session);
+                            }}
+                            onDoubleClick={() => {
+                              if (!saving) startInlineRename(session);
+                            }}
+                          >
+                            {isRunning ? (
+                              <span className="project-session-spinner" title="正在处理" />
+                            ) : isWaiting ? (
+                              <span className="project-status-dot is-waiting" title={groupSessionWaitingLabel(session.status)} />
+                            ) : session.is_scheduled ? (
+                              <span className="project-tree-session-icon" title="定时任务会话">
+                                <Icon name="clock" size={13} />
+                              </span>
+                            ) : null}
+                            <span className="project-tree-session-title" title={`${session.name}（双击可重命名）`}>
+                              {session.name}
+                            </span>
+                            {isRunning ? (
+                              <span className="project-session-badge is-running">执行中</span>
+                            ) : isWaiting ? (
+                              <span className="project-session-badge is-waiting">{groupSessionWaitingLabel(session.status)}</span>
+                            ) : (
+                              <time>{time(session.updated_at ?? session.created_at)}</time>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="project-tree-menu-btn"
+                          aria-label={`${session.name}的操作`}
+                          aria-expanded={menu?.kind === "session" && menu.sessionId === session.id}
+                          disabled={saving || isEditing}
+                          onClick={e => {
+                            menuTriggerRef.current = e.currentTarget;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setMenu(
+                              menu?.kind === "session" && menu.sessionId === session.id
+                                ? null
+                                : {
+                                    kind: "session",
+                                    groupId: group.id,
+                                    sessionId: session.id,
+                                    top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 160)),
+                                    left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)),
+                                  },
+                            );
+                          }}
+                        >
+                          <Icon name="more" size={14} />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+
+                {hiddenCount > 0 ? (
+                  <button
+                    type="button"
+                    className="project-tree-more-btn"
+                    onClick={() => onToggleShowAll(group.id)}
+                  >
+                    展开更多 ({hiddenCount})
+                  </button>
+                ) : showAll && !normalizedQuery && !onlyRunning && matchingSessions.length > DEFAULT_VISIBLE_GROUP_SESSIONS ? (
+                  <button
+                    type="button"
+                    className="project-tree-more-btn"
+                    onClick={() => onToggleShowAll(group.id)}
+                  >
+                    收起较早历史
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      {groups.length > 0 && visibleGroups.length === 0 && (
+        <p className="project-tree-empty">{onlyRunning ? "当前没有正在执行的群聊任务" : "没有找到匹配的群聊或会话"}</p>
+      )}
+
+      {renderMenus()}
+    </div>
+  );
+}
+
 function time(value: string | null) {
   if (!value) return "";
   const date = new Date(value);

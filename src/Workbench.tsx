@@ -12,7 +12,7 @@ import { clearSessionOverrides, transferDraftOverrides } from "./features/chats/
 import { useSidebarLayout } from "./hooks/useSidebarLayout";
 import { readStoredRecord, useWorkbenchPreferences } from "./hooks/useWorkbenchPreferences";
 import GroupDialog from "./features/chats/GroupDialog";
-import { GroupSidebarList, GroupHub, SessionSidebar, SessionDialog, DeleteSessionDialog, type ChatSession } from "./features/chats/GroupSessions";
+import { GroupHub, GroupTreeList, isGroupSessionActive, SessionSidebar, SessionDialog, DeleteSessionDialog, type ChatSession } from "./features/chats/GroupSessions";
 import Icon from "./components/Icon";
 import Dialog from "./components/Dialog";
 import Avatar from "./components/Avatar";
@@ -49,11 +49,38 @@ export default function Workbench() {
   async function toggleDispatch() {try {await invoke("dispatch_control",{paused:!paused});setPaused(!paused);}catch(cause){setError(String(cause));}}
   const [projects, setProjects] = useState<Project[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
+  const groupsRef = useRef<Group[]>(groups);
+  groupsRef.current = groups;
   const [groupHub, setGroupHub] = useState(false);
-  const [sessions, setSessions] = useState<GroupSession[]>([]);
-  const [sessionsOwner, setSessionsOwner] = useState("");
-  const [sessionsLoading, setSessionsLoading] = useState(false);
-  const sessionsRevision = useRef(0);
+  const [groupSessionsByGroup, setGroupSessionsByGroup] = useState<Record<string, GroupSession[]>>({});
+  const [groupSessionsLoadingByGroup, setGroupSessionsLoadingByGroup] = useState<Record<string, boolean>>({});
+  const groupSessionsRevisions = useRef<Record<string, number>>({});
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(() => readStoredRecord<boolean>("ai-gent.expanded-groups.v1"));
+  const [showAllGroupSessions, setShowAllGroupSessions] = useState<Record<string, boolean>>({});
+  const [groupOnlyRunning, setGroupOnlyRunning] = useState(false);
+  const [groupShowArchived, setGroupShowArchived] = useState(false);
+  const [groupQuery, setGroupQuery] = useState("");
+  const toggleGroupExpanded = useCallback((groupId: string, forced?: boolean) => {
+    setExpandedGroups(prev => {
+      const nextVal = forced ?? !prev[groupId];
+      if (Boolean(prev[groupId]) === nextVal) return prev;
+      const next = { ...prev, [groupId]: nextVal };
+      if (!nextVal) delete next[groupId];
+      try { localStorage.setItem("ai-gent.expanded-groups.v1", JSON.stringify(next)); } catch {}
+      return next;
+    });
+  }, []);
+  const toggleAllGroupsExpanded = useCallback((expandAll: boolean) => {
+    const next: Record<string, boolean> = {};
+    if (expandAll) {
+      for (const g of groupsRef.current) next[g.id] = true;
+    }
+    setExpandedGroups(next);
+    try { localStorage.setItem("ai-gent.expanded-groups.v1", JSON.stringify(next)); } catch {}
+  }, []);
+  const toggleGroupShowAll = useCallback((groupId: string) => {
+    setShowAllGroupSessions(prev => ({ ...prev, [groupId]: !prev[groupId] }));
+  }, []);
   const [privateSessions, setPrivateSessions] = useState<PrivateSession[]>([]);
   const [privateSessionsOwner, setPrivateSessionsOwner] = useState("");
   const [privateSessionsLoading, setPrivateSessionsLoading] = useState(false);
@@ -105,10 +132,16 @@ export default function Workbench() {
   const lastProjectIdRef = useRef<string | null>((() => {
     try { return localStorage.getItem("ai-gent.last-project-id.v1"); } catch { return null; }
   })());
+  const lastGroupIdRef = useRef<string | null>((() => {
+    try { return localStorage.getItem("ai-gent.last-group-id.v1"); } catch { return null; }
+  })());
   useEffect(() => {
     if (selection.kind === "project") {
       lastProjectIdRef.current = selection.id;
       try { localStorage.setItem("ai-gent.last-project-id.v1", selection.id); } catch {}
+    } else if (selection.kind === "group") {
+      lastGroupIdRef.current = selection.id;
+      try { localStorage.setItem("ai-gent.last-group-id.v1", selection.id); } catch {}
     }
   }, [selection]);
   const [mode, setMode] = useState<"chats" | "projects">("chats");
@@ -197,7 +230,8 @@ export default function Workbench() {
     return () => window.removeEventListener("keydown", onKey);
   }, [settingsTab]);
   const group = selection.kind === "group" ? groups.find(g => g.id === selection.id) : undefined;
-  const groupSessions = sessionsOwner === group?.id ? sessions : [];
+  const groupSessions = group ? (groupSessionsByGroup[group.id] ?? []) : [];
+  const sessionsLoading = group ? (!!groupSessionsLoadingByGroup[group.id] && !(group.id in groupSessionsByGroup)) : false;
   const session = groupSessions.find(s => s.id === sessionSelection[group?.id ?? ""]) ?? groupSessions.find(s => !s.archived && !s.is_scheduled) ?? groupSessions.find(s => !s.archived) ?? groupSessions[0];
   const inGroup = mode === "chats" && !!group && !groupHub;
   const project = selection.kind === "project" ? projects.find(p => p.id === selection.id) : projects.find(p => p.id === group?.project_id);
@@ -215,7 +249,7 @@ export default function Workbench() {
   const inAgent = mode === "chats" && !groupHub && !group && selection.kind !== "project" && selectedExists;
   const isAgentDraft = inAgent && !!selectedAgent && draftTarget?.kind === "agent" && draftTarget.agentId === selectedAgent;
   const isDraft = isGroupDraft || isProjectDraft || isAgentDraft;
-  const hasSessions = !gitOpen && !schedulesOpen && !(groupHub && mode === "chats") && (inGroup || inAgent);
+  const hasSessions = !gitOpen && !schedulesOpen && !(groupHub && mode === "chats") && inAgent;
   const {
     sidebarLayout,
     sidebarWidths,
@@ -263,7 +297,22 @@ export default function Workbench() {
     notify(`已切换到 ${agentName(agent)}`);
   }
   function openGroup(id: string) { setGitOpen(false); setSchedulesOpen(false); setSelection({ kind: "group", id }); setGroupHub(false); setMode("chats"); setTab("chats"); setRail("groups"); }
-  function showGroups() { setGitOpen(false); setSchedulesOpen(false); setGroupHub(true); setMode("chats"); setRail("groups"); }
+  function showGroups() {
+    setGitOpen(false);
+    setSchedulesOpen(false);
+    setMode("chats");
+    setRail("groups");
+    const targetGroup =
+      (selection.kind === "group" && groups.find(g => g.id === selection.id)) ||
+      (lastGroupIdRef.current && groups.find(g => g.id === lastGroupIdRef.current)) ||
+      groups[0];
+    if (targetGroup) {
+      setGroupHub(false);
+      setSelection({ kind: "group", id: targetGroup.id });
+    } else {
+      setGroupHub(true);
+    }
+  }
   function openGitPanel(path?: string) {
     setSchedulesOpen(false);
     setGitPath(path ?? project?.primary_root ?? visibleSnapshot.session?.workspace_path ?? projects[0]?.primary_root);
@@ -281,12 +330,13 @@ export default function Workbench() {
         setSessionSelection(next);
         try { localStorage.setItem("ai-gent.selected-sessions.v1", JSON.stringify(next)); } catch { /* ignore */ }
         try {
-          sessionsRevision.current += 1;
+          groupSessionsRevisions.current[task.group_id] = (groupSessionsRevisions.current[task.group_id] ?? 0) + 1;
           const list = await getGroupSessions(task.group_id);
-          setSessionsOwner(task.group_id);
-          setSessions(list);
+          setGroupSessionsByGroup(current => ({ ...current, [task.group_id!]: list }));
         } catch { /* ignore */ }
       }
+      toggleGroupExpanded(task.group_id, true);
+      setGroupShowArchived(false);
       openGroup(task.group_id);
       return;
     }
@@ -348,6 +398,14 @@ export default function Workbench() {
       return null;
     }
   }
+  function startNewGroupSessionFor(groupId: string) {
+    setGroupShowArchived(false);
+    setGroupOnlyRunning(false);
+    toggleGroupExpanded(groupId, true);
+    openGroup(groupId);
+    clearSessionOverrides(`group:${groupId}:draft`);
+    setDraftTarget({ kind: "group", groupId });
+  }
   function startNewProjectSessionFor(projectId: string) {
     setProjectShowArchived(false);
     setProjectOnlyRunning(false);
@@ -359,8 +417,7 @@ export default function Workbench() {
   }
   function startNewSession() {
     if (inGroup && group) {
-      clearSessionOverrides(`group:${group.id}:draft`);
-      setDraftTarget({ kind: "group", groupId: group.id });
+      startNewGroupSessionFor(group.id);
     } else if (inProject && project) {
       startNewProjectSessionFor(project.id);
     } else if (inAgent && selectedAgent) {
@@ -402,8 +459,11 @@ export default function Workbench() {
     if ("group_id" in saved) {
       const targetKey = saved.id === saved.group_id ? `group:${saved.group_id}` : `group:${saved.group_id}:${saved.id}`;
       transferDraftOverrides(`group:${saved.group_id}:draft`, targetKey);
-      sessionsRevision.current += 1;
-      setSessions(current => [saved, ...current.filter(s => s.id !== saved.id)]);
+      groupSessionsRevisions.current[saved.group_id] = (groupSessionsRevisions.current[saved.group_id] ?? 0) + 1;
+      setGroupSessionsByGroup(current => ({
+        ...current,
+        [saved.group_id]: [saved, ...(current[saved.group_id] ?? []).filter(s => s.id !== saved.id)],
+      }));
       selectSession(saved);
       setGroups(current => current.map(g => g.id === saved.group_id ? { ...g, session_count: (g.session_count ?? 1) + 1 } : g));
     } else if ("project_id" in saved) {
@@ -431,8 +491,11 @@ export default function Workbench() {
     try {
       if ("group_id" in target) {
         const saved = await saveGroupSession(target.group_id, trimmed, target);
-        sessionsRevision.current += 1;
-        setSessions(current => current.map(s => s.id === saved.id ? saved : s));
+        groupSessionsRevisions.current[target.group_id] = (groupSessionsRevisions.current[target.group_id] ?? 0) + 1;
+        setGroupSessionsByGroup(current => ({
+          ...current,
+          [target.group_id]: (current[target.group_id] ?? []).map(s => s.id === saved.id ? saved : s),
+        }));
       } else if ("project_id" in target) {
         const saved = await saveProjectSession(target.project_id, trimmed, target);
         projectSessionsRevisions.current[target.project_id] = (projectSessionsRevisions.current[target.project_id] ?? 0) + 1;
@@ -476,10 +539,12 @@ export default function Workbench() {
     setSessionSaving(true);
     try {
       if ("group_id" in target) {
-        if (!group) return;
         const updated = await saveGroupSession(target.group_id, target.name, target, !target.archived);
-        sessionsRevision.current += 1;
-        setSessions(current => current.map(s => s.id === updated.id ? updated : s));
+        groupSessionsRevisions.current[target.group_id] = (groupSessionsRevisions.current[target.group_id] ?? 0) + 1;
+        setGroupSessionsByGroup(current => ({
+          ...current,
+          [target.group_id]: (current[target.group_id] ?? []).map(s => s.id === updated.id ? updated : s),
+        }));
         setGroups(await getGroups()); notify(updated.archived ? "会话已归档，记录仍保留" : "会话已恢复");
       } else if ("project_id" in target) {
         const updated = await saveProjectSession(target.project_id, target.name, target, !target.archived);
@@ -500,8 +565,11 @@ export default function Workbench() {
   function sessionDeleted(deleted: ChatSession) {
     setDeleteSession(null);
     if ("group_id" in deleted) {
-      sessionsRevision.current += 1;
-      setSessions(current => current.filter(s => s.id !== deleted.id));
+      groupSessionsRevisions.current[deleted.group_id] = (groupSessionsRevisions.current[deleted.group_id] ?? 0) + 1;
+      setGroupSessionsByGroup(current => ({
+        ...current,
+        [deleted.group_id]: (current[deleted.group_id] ?? []).filter(s => s.id !== deleted.id),
+      }));
       if (session?.id === deleted.id) setSnapshot(emptySnapshot);
       const next = { ...sessionSelection };
       if (next[deleted.group_id] === deleted.id) delete next[deleted.group_id];
@@ -539,9 +607,18 @@ export default function Workbench() {
     setGroupDialog(null);
     setSessionDialog(null);
     setDeleteSession(null);
-    setGroups(current => current.filter(g => g.id !== deleted.id));
-    sessionsRevision.current += 1;
-    setSessions([]); setSessionsOwner(""); setSessionsLoading(false);
+    const remainingGroups = groups.filter(g => g.id !== deleted.id);
+    setGroups(remainingGroups);
+    groupSessionsRevisions.current[deleted.id] = (groupSessionsRevisions.current[deleted.id] ?? 0) + 1;
+    setGroupSessionsByGroup(prev => { const next = { ...prev }; delete next[deleted.id]; return next; });
+    toggleGroupExpanded(deleted.id, false);
+    if (lastGroupIdRef.current === deleted.id) {
+      lastGroupIdRef.current = remainingGroups[0]?.id ?? null;
+      try {
+        if (lastGroupIdRef.current) localStorage.setItem("ai-gent.last-group-id.v1", lastGroupIdRef.current);
+        else localStorage.removeItem("ai-gent.last-group-id.v1");
+      } catch {}
+    }
     setSnapshot(emptySnapshot);
     const next = { ...sessionSelection };
     delete next[deleted.id];
@@ -626,18 +703,54 @@ export default function Workbench() {
   const snapshotConversationId = useRef<string | undefined>(undefined);
   snapshotConversationId.current = visibleSnapshot.conversation_id;
 
+  const loadAllGroupSessions = useCallback((targetGroups: Group[], showLoading = false) => {
+    if (!targetGroups.length) return;
+    if (showLoading) {
+      setGroupSessionsLoadingByGroup(prev => {
+        const next = { ...prev };
+        for (const g of targetGroups) {
+          if (!(g.id in groupSessionsByGroup)) next[g.id] = true;
+        }
+        return next;
+      });
+    }
+    const revisions: Record<string, number> = {};
+    for (const g of targetGroups) {
+      revisions[g.id] = groupSessionsRevisions.current[g.id] ?? 0;
+    }
+    void Promise.allSettled(
+      targetGroups.map(async g => {
+        const list = await getGroupSessions(g.id);
+        return { groupId: g.id, list };
+      }),
+    ).then(results => {
+      const updates: Record<string, GroupSession[]> = {};
+      let hasUpdates = false;
+      for (const res of results) {
+        if (res.status === "fulfilled") {
+          const { groupId, list } = res.value;
+          if ((groupSessionsRevisions.current[groupId] ?? 0) === revisions[groupId]) {
+            updates[groupId] = list;
+            hasUpdates = true;
+          }
+        }
+      }
+      if (hasUpdates) {
+        setGroupSessionsByGroup(prev => ({ ...prev, ...updates }));
+      }
+      if (showLoading) {
+        setGroupSessionsLoadingByGroup(prev => {
+          const next = { ...prev };
+          for (const g of targetGroups) next[g.id] = false;
+          return next;
+        });
+      }
+    });
+  }, []);
   useEffect(() => {
-    if (!group?.id) { setSessionsOwner(""); setSessions([]); setSessionsLoading(false); return; }
-    const groupId = group.id;
-    let active = true;
-    setSessionsOwner(groupId); setSessions([]); setSessionsLoading(true);
-    const revision = sessionsRevision.current;
-    void getGroupSessions(groupId)
-      .then(result => { if (active && revision === sessionsRevision.current) setSessions(result); })
-      .catch(cause => { if (active) setError(String(cause)); })
-      .finally(() => { if (active) setSessionsLoading(false); });
-    return () => { active = false; };
-  }, [group?.id]);
+    if (!groups.length) return;
+    loadAllGroupSessions(groups, inGroup);
+  }, [groups, inGroup, loadAllGroupSessions]);
   useEffect(() => {
     if (!inAgent || !selectedAgent) { setPrivateSessionsOwner(""); setPrivateSessions([]); setPrivateSessionsLoading(false); return; }
     const agentId = selectedAgent;
@@ -761,14 +874,11 @@ export default function Workbench() {
       if (batch.resyncAll || batch.scopes.has("groups")) {
         void getGroups().then(setGroups).catch(cause => setError(String(cause)));
       }
-      if (group?.id && (batch.resyncAll || batch.scopes.has("group_sessions"))) {
-        const groupId = group.id;
-        if (batch.resyncAll || batch.groupIds.size === 0 || batch.groupIds.has(groupId)) {
-          const revision = sessionsRevision.current;
-          void getGroupSessions(groupId)
-            .then(result => { if (revision === sessionsRevision.current) setSessions(result); })
-            .catch(cause => setError(String(cause)));
-        }
+      if (groupsRef.current.length > 0 && (batch.resyncAll || batch.scopes.has("group_sessions") || batch.scopes.has("groups") || batch.scopes.has("snapshot") || batch.scopes.has("schedules"))) {
+        const targets = (batch.resyncAll || batch.groupIds.size === 0)
+          ? groupsRef.current
+          : groupsRef.current.filter(g => batch.groupIds.has(g.id));
+        loadAllGroupSessions(targets.length ? targets : groupsRef.current, false);
       }
       if (inAgent && selectedAgent && (batch.resyncAll || batch.scopes.has("private_sessions"))) {
         const agentId = selectedAgent;
@@ -810,7 +920,12 @@ export default function Workbench() {
     if (currentKey.current === selected && reqSeq === snapshotReqSeq.current) {
       setSnapshot(prev => mergeSnapshotWithLiveStream(prev, result));
     }
-    if (currentKey.current === selected && conversations) setSessions(conversations);
+    if (currentKey.current === selected && conversations && group) {
+      setGroupSessionsByGroup(prev => ({ ...prev, [group.id]: conversations }));
+    }
+    if (inGroup && groupsRef.current.length > 1) {
+      loadAllGroupSessions(groupsRef.current, false);
+    }
     if (currentKey.current === selected && privateList) setPrivateSessions(privateList);
     if (currentKey.current === selected && projectList && project) {
       setProjectSessionsByProject(prev => ({ ...prev, [project.id]: projectList }));
@@ -935,9 +1050,18 @@ export default function Workbench() {
     0,
   );
   const allProjectsExpanded = projects.length > 0 && projects.every(p => Boolean(expandedProjects[p.id]));
+  const groupActiveCount = groups.reduce(
+    (sum, g) => sum + (groupSessionsByGroup[g.id] ?? []).filter(s => !s.archived && isGroupSessionActive(s.status)).length,
+    0,
+  );
+  const groupArchivedCount = groups.reduce(
+    (sum, g) => sum + (groupSessionsByGroup[g.id] ?? []).filter(s => s.archived).length,
+    0,
+  );
+  const allGroupsExpanded = groups.length > 0 && groups.every(g => Boolean(expandedGroups[g.id]));
   const workbenchClass = [
     "workbench",
-    fullStage ? "full-stage" : isHubMode ? "hub-mode" : hasSessions ? "session-mode" : mode === "projects" ? "projects-tree-mode" : "",
+    fullStage ? "full-stage" : isHubMode ? "hub-mode" : hasSessions ? "session-mode" : (mode === "projects" || inGroup) ? "projects-tree-mode" : "",
     !fullStage && !isHubMode && sidebarLayout.workspaceCollapsed ? "hide-workspace" : "",
     hasSessions && sidebarLayout.sessionsCollapsed ? "hide-sessions" : "",
   ].filter(Boolean).join(" ");
@@ -950,7 +1074,81 @@ export default function Workbench() {
   return <div className={`app-shell ${gitOpen ? "git-mode" : schedulesOpen ? "schedules-mode" : ""}`}>
     <header className="app-topbar"><div className="brand"><img className="brand-mark" src={appIcon} alt="" /><span>AgentCrew<span className="brand-edition">桌面版</span><small>多端协同 · 智能体工作台</small></span></div><nav className="top-nav" aria-label="工作区"><button className={!fullStage && mode === "chats" ? "active" : ""} onClick={() => { setGitOpen(false); setSchedulesOpen(false); setGroupHub(false); setMode("chats"); setTab("chats"); if (selection.kind === "project") setSelection(defaultPrivateSelection()); }}>对话</button><button className={!fullStage && mode === "projects" ? "active" : ""} onClick={() => { setGitOpen(false); setSchedulesOpen(false); setGroupHub(false); setMode("projects"); const targetProject = (selection.kind === "project" && projects.find(p => p.id === selection.id)) || (lastProjectIdRef.current && projects.find(p => p.id === lastProjectIdRef.current)) || projects[0]; if (targetProject) setSelection({ kind: "project", id: targetProject.id }); }}>项目空间</button></nav><div className="topbar-end"><button type="button" className="icon-button" onClick={() => setTheme(t => t === "dark" ? "light" : "dark")} title={theme === "dark" ? "切换为浅色主题" : "切换为暗黑主题"} aria-label={theme === "dark" ? "切换为浅色主题" : "切换为暗黑主题"}><Icon name={theme === "dark" ? "sun" : "moon"} size={17} /></button>{quotaAlertText && <button type="button" className="quota-alert-btn" onClick={() => openSettings("usage")} title="查看用量与额度 (⌘U)"><span className="quota-alert-dot" /><span>{quotaAlertText}</span></button>}<span className="local-badge"><Icon name="shield" size={14} />本机工作台</span><button className="profile-button" aria-label="工作台设置" onClick={() => openSettings("agents")}>我</button></div></header>
     <div className={workbenchClass} style={workbenchStyle}><aside className="agent-rail" aria-label="成员导航"><button className={`rail-button ${!fullStage && !groupHub && rail === "all" ? "active" : ""}`} onClick={showAllChats}><span className="rail-icon"><Icon name="chat" size={23} /></span><span>对话</span></button><button className={`rail-button ${!fullStage && rail === "groups" ? "active" : ""}`} onClick={showGroups} aria-label="查看所有群聊"><span className="rail-icon"><Icon name="group" size={23} /></span><span>群聊</span></button><div className="rail-rule" />{connectedAgents.map(agent => <button className={`rail-button ${!fullStage && rail === agent.id ? "active" : ""}`} key={agent.id} onClick={() => selectAgent(agent.id)} title={`${agent.name} 私聊`}><span className="rail-avatar"><Avatar agent={agent.id} /><i className={agent.availability === "ready" ? "ready" : ""} /></span><span>{agent.name}</span></button>)}<button className="rail-button add-agent" onClick={() => setPairing(true)}><span className="rail-icon dashed"><Icon name="plus" size={23} /></span><span>接入</span></button><div className="rail-spacer" /><button className={`rail-button ${schedulesOpen ? "active" : ""}`} onClick={() => openSchedulesPanel()} title="定时任务中心"><span className="rail-icon"><Icon name="clock" size={21} /></span><span>定时</span></button><button className="rail-button" onClick={() => openSettings("agents")}><span className="rail-icon"><Icon name="settings" size={21} /></span><span>设置</span></button><span className="rail-version">v{info?.version ?? "0.1.3"}</span></aside>
-    {gitOpen ? <GitPanel projects={projects} initialPath={gitPath} onAddProjectPath={addProjectPath} onNotify={notify} onClose={() => setGitOpen(false)} /> : schedulesOpen ? <SchedulesPanel tasks={scheduledTasks} runs={scheduledRuns} loading={schedulesLoading} paused={paused} agents={agents} projects={projects} groups={groups} probes={probesByAgent} onRefresh={refreshSchedules} onToggleDispatch={toggleDispatch} onOpenTarget={openScheduleTarget} onNotify={notify} onError={msg => setError(msg)} /> : isHubMode ? <main className="hub-workspace">{error && <div className="global-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError(null)}><Icon name="close" size={16} /></button></div>}{loading ? <div className="loading-conversation">正在读取群聊…</div> : <GroupHub groups={groups} projects={projects} onSelect={g => openGroup(g.id)} onCreate={() => setGroupDialog("new")} />}</main> : <>{showWorkspaceSidebar && (inGroup ? <aside className="conversation-sidebar group-sidebar" aria-label="群聊"><div className="sidebar-profile"><div><strong>我的工作台</strong><small>和自己的 Agent 一起工作</small></div><button type="button" className="sidebar-collapse-btn" title="收起我的工作台 (⌘B)" aria-label="收起我的工作台" onClick={() => toggleWorkspaceSidebar(true)}><Icon name="chevronsLeft" size={15} /></button></div><div className="group-sidebar-heading"><span>协作群</span><button onClick={showGroups} title="查看所有群聊" aria-label="查看所有群聊">{groups.length}<Icon name="right" size={12} /></button></div><GroupSidebarList groups={groups} projects={projects} selectedId={group?.id} onSelect={openGroup} onSettings={openGroupDialog} onDelete={target => openGroupDialog(target, true)} /><div className="group-sidebar-heading"><span>群成员</span></div><div className="group-sidebar-members">{group?.members.map(id => <Avatar agent={id} small key={id} />)}<Avatar agent="me" small /></div><div className="sidebar-footer"><span className="presence-dot connected" /><span>{desktop ? "记录保存在本机" : "浏览器预览"}</span></div><div className={`sidebar-resize-handle ${resizingSidebar === "workspace" ? "is-resizing" : ""}`} role="separator" aria-orientation="vertical" aria-label="调整工作台侧栏宽度" title="拖动调整宽度，双击恢复默认" onMouseDown={event => startSidebarResize("workspace", event)} onDoubleClick={() => resetSidebarWidth("workspace")} /></aside> : <aside className="conversation-sidebar" aria-label="会话导航"><div className="sidebar-profile"><Avatar agent="me" small /><div><strong>我的工作台</strong><small>和自己的 Agent 一起工作</small></div><button type="button" className="sidebar-collapse-btn" title="收起我的工作台 (⌘B)" aria-label="收起我的工作台" onClick={() => toggleWorkspaceSidebar(true)}><Icon name="chevronsLeft" size={15} /></button></div>
+    {gitOpen ? <GitPanel projects={projects} initialPath={gitPath} onAddProjectPath={addProjectPath} onNotify={notify} onClose={() => setGitOpen(false)} /> : schedulesOpen ? <SchedulesPanel tasks={scheduledTasks} runs={scheduledRuns} loading={schedulesLoading} paused={paused} agents={agents} projects={projects} groups={groups} probes={probesByAgent} onRefresh={refreshSchedules} onToggleDispatch={toggleDispatch} onOpenTarget={openScheduleTarget} onNotify={notify} onError={msg => setError(msg)} /> : isHubMode ? <main className="hub-workspace">{error && <div className="global-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError(null)}><Icon name="close" size={16} /></button></div>}{loading ? <div className="loading-conversation">正在读取群聊…</div> : <GroupHub groups={groups} projects={projects} onSelect={g => openGroup(g.id)} onCreate={() => setGroupDialog("new")} />}</main> : <>{showWorkspaceSidebar && (inGroup ? <aside className="conversation-sidebar" aria-label="群聊导航"><div className="sidebar-profile"><Avatar agent="me" small /><div><strong>我的工作台</strong><small>和自己的 Agent 一起工作</small></div><button type="button" className="sidebar-collapse-btn" title="收起我的工作台 (⌘B)" aria-label="收起我的工作台" onClick={() => toggleWorkspaceSidebar(true)}><Icon name="chevronsLeft" size={15} /></button></div>
+      <label className="sidebar-search"><Icon name="search" size={17} /><input aria-label="搜索群聊或历史会话" placeholder="搜索群聊或历史会话…" value={groupQuery} onChange={e => setGroupQuery(e.target.value)} /><kbd>⌕</kbd></label>
+      <div className="conversation-list">
+        <div className="list-heading project-list-heading">
+          <span>{groupShowArchived ? `已归档会话 (${groupArchivedCount})` : `协作群 (${groups.length})`}</span>
+          {groupShowArchived ? (
+            <button type="button" className="project-heading-link" onClick={() => setGroupShowArchived(false)}>返回群聊</button>
+          ) : (
+            <div className="project-heading-actions">
+              {groupActiveCount > 0 && (
+                <button
+                  type="button"
+                  className={`project-running-filter ${groupOnlyRunning ? "active" : ""}`}
+                  aria-pressed={groupOnlyRunning}
+                  title={groupOnlyRunning ? "显示全部群聊与会话" : "仅看正在执行或待处理的群聊任务"}
+                  onClick={() => setGroupOnlyRunning(prev => !prev)}
+                >
+                  <span className="project-status-dot is-running" />
+                  <span>{groupActiveCount} 进行中</span>
+                </button>
+              )}
+              {groups.length > 0 && (
+                <button
+                  type="button"
+                  className="project-heading-link"
+                  onClick={() => toggleAllGroupsExpanded(!allGroupsExpanded)}
+                >
+                  {allGroupsExpanded ? "收起全部" : "展开全部"}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        <GroupTreeList
+          groups={groups}
+          projects={projects}
+          sessionsByGroup={groupSessionsByGroup}
+          loadingByGroup={groupSessionsLoadingByGroup}
+          selectedGroupId={group?.id}
+          selectedSessionId={session?.id}
+          isDraft={isGroupDraft}
+          draftGroupId={draftTarget?.kind === "group" ? draftTarget.groupId : undefined}
+          expandedGroups={expandedGroups}
+          showAllByGroup={showAllGroupSessions}
+          query={groupQuery}
+          onlyRunning={groupOnlyRunning}
+          showArchived={groupShowArchived}
+          saving={sessionSaving}
+          onToggleExpand={toggleGroupExpanded}
+          onToggleShowAll={toggleGroupShowAll}
+          onSelectGroup={id => { setDraftTarget(null); openGroup(id); }}
+          onSelectSession={(groupId, sess) => { openGroup(groupId); selectSession(sess); }}
+          onCreateSession={startNewGroupSessionFor}
+          onRenameSession={renameSessionInline}
+          onArchiveSession={archiveSession}
+          onDeleteSession={setDeleteSession}
+          onSettings={openGroupDialog}
+          onDeleteGroup={target => openGroupDialog(target, true)}
+        />
+        <div className="project-tree-footer-actions">
+          <button className="new-group-button" onClick={() => setGroupDialog("new")}><Icon name="plus" size={16} />创建协作群</button>
+          {(groupArchivedCount > 0 || groupShowArchived) && (
+            <button
+              type="button"
+              className={`project-archived-toggle ${groupShowArchived ? "active" : ""}`}
+              onClick={() => { setGroupOnlyRunning(false); setGroupShowArchived(prev => !prev); }}
+            >
+              {groupShowArchived ? "返回群聊" : `已归档 (${groupArchivedCount})`}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="sidebar-footer"><span className={`presence-dot ${desktop ? "connected" : ""}`} /><span>{desktop ? "记录保存在本机" : "浏览器预览"}</span><button className="icon-button" title="设置与用量" aria-label="打开设置与用量" onClick={() => openSettings("agents")}><Icon name="shield" size={15} /></button></div>
+      <div className={`sidebar-resize-handle ${resizingSidebar === "workspace" ? "is-resizing" : ""}`} role="separator" aria-orientation="vertical" aria-label="调整工作台侧栏宽度" title="拖动调整宽度，双击恢复默认" onMouseDown={event => startSidebarResize("workspace", event)} onDoubleClick={() => resetSidebarWidth("workspace")} />
+    </aside> : <aside className="conversation-sidebar" aria-label="会话导航"><div className="sidebar-profile"><Avatar agent="me" small /><div><strong>我的工作台</strong><small>和自己的 Agent 一起工作</small></div><button type="button" className="sidebar-collapse-btn" title="收起我的工作台 (⌘B)" aria-label="收起我的工作台" onClick={() => toggleWorkspaceSidebar(true)}><Icon name="chevronsLeft" size={15} /></button></div>
       <label className="sidebar-search"><Icon name="search" size={17} /><input aria-label={mode === "projects" ? "搜索项目或历史会话" : "搜索会话"} placeholder={mode === "projects" ? "搜索项目或历史会话…" : tab === "contacts" ? "搜索成员" : "搜索会话或 Agent…"} value={query} onChange={e => setQuery(e.target.value)} /><kbd>⌕</kbd></label>
       <div className="conversation-list">{mode === "projects" ? <>
         <div className="list-heading project-list-heading">
@@ -1040,9 +1238,9 @@ export default function Workbench() {
       {connectedAgents.filter(a => a.id !== "codex" && a.id !== "deepseek" && (rail === "all" || rail === a.id) && a.name.toLowerCase().includes(query.toLowerCase())).map(a => <button className={`conversation-item ${selection.kind === "agent" && selection.id === a.id ? "selected" : ""}`} key={a.id} onClick={() => setSelection({ kind: "agent", id: a.id })}><Avatar agent={a.id}/><span className="conversation-text"><span className="conversation-name"><strong>{a.name}</strong><span className="connected-dot" /></span><small>{a.error ?? a.provider_kind}</small></span></button>)}{rail === "all" && <><div className="list-heading group-list-heading"><span>协作群</span><span>{filteredGroups.length}</span></div>{filteredGroups.map(g => <button className={`conversation-item ${selection.kind === "group" && selection.id === g.id ? "selected" : ""}`} key={g.id} onClick={() => openGroup(g.id)}><Avatar agent="group" /><span className="conversation-text"><span className="conversation-name"><strong title={g.name}>{g.name}</strong><time>{clock(g.updated_at)}</time></span><small>{running(g.status ?? "") ? "Agent 正在处理任务…" : g.preview ?? `${g.members.length} 位 Agent · 你`}</small></span></button>)}{!filteredGroups.length && <p className="no-groups">{query ? "没有找到匹配的群聊" : "让不同的想法，在一个群里碰面。"}</p>}</>}</>}</div>
       <div className="sidebar-footer"><span className={`presence-dot ${desktop ? "connected" : ""}`} /><span>{desktop ? "记录保存在本机" : "浏览器预览"}</span><button className="icon-button" title="设置与用量" aria-label="打开设置与用量" onClick={() => openSettings("agents")}><Icon name="shield" size={15} /></button></div>
       <div className={`sidebar-resize-handle ${resizingSidebar === "workspace" ? "is-resizing" : ""}`} role="separator" aria-orientation="vertical" aria-label="调整工作台侧栏宽度" title="拖动调整宽度，双击恢复默认" onMouseDown={event => startSidebarResize("workspace", event)} onDoubleClick={() => resetSidebarWidth("workspace")} />
-    </aside>)}{showSessionSidebar && (inGroup && group ? <SessionSidebar key={group.id} sessions={groupSessions} selected={isGroupDraft ? undefined : session} isDraft={isGroupDraft} loading={sessionsLoading} saving={sessionSaving} onCollapse={() => toggleSessionsSidebar(true)} onRename={renameSessionInline} onArchive={archiveSession} onDelete={setDeleteSession} onSelect={selectSession} onCreate={startNewSession} resizing={resizingSidebar === "session"} onResizeStart={event => startSidebarResize("session", event)} onResizeReset={() => resetSidebarWidth("session")} /> : inAgent && <SessionSidebar key={`agent:${selectedAgent}`} sessions={agentSessions} selected={isAgentDraft ? undefined : privateSession} isDraft={isAgentDraft} loading={privateSessionsLoading} saving={sessionSaving} searchPlaceholder={`搜索 ${agentName(selectedAgent)} 会话`} bottomNote="会话独立 · 上下文隔离" onCollapse={() => toggleSessionsSidebar(true)} onRename={renameSessionInline} onArchive={archiveSession} onDelete={setDeleteSession} onSelect={selectPrivateSession} onCreate={startNewSession} resizing={resizingSidebar === "session"} onResizeStart={event => startSidebarResize("session", event)} onResizeReset={() => resetSidebarWidth("session")} />)}<main className="conversation-workspace">{!showingChat && sidebarControls && <div className="workspace-collapsed-bar">{sidebarControls}</div>}{!desktop && <div className="preview-notice">浏览器预览<span>Agent 执行与项目目录选择请使用桌面版。</span></div>}{error && <div className="global-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError(null)}><Icon name="close" size={16} /></button></div>}{isWorkspaceWaiting ? <div className="loading-conversation"><span className="small-spinner" />{inGroup || inAgent || inProject ? (sessionsLoading || privateSessionsLoading || projectSessionsLoading) ? "正在读取会话…" : "请选择或新建会话" : checkingAgents || discovering ? "正在连接本机已安装的 Agent…" : "正在打开你的工作台…"}</div> : !selectedExists ? <div className="conversation-welcome"><div className="welcome-mark"><Icon name="spark" size={37}/></div><h2>还没有已连接的 Agent</h2><p>在设置中自动检测并连接本机已安装的 Agent，或手动添加一位 Agent 后开始对话。</p><div className="pairing-actions"><button className="primary" disabled={discovering} onClick={()=>void discoverLocalAgents(true)}>{discovering ? "正在检测本机 Agent…" : "自动检测并连接"}</button><button className="outline-button" onClick={()=>setPairing(true)}><Icon name="plus" size={16}/>手动添加 Agent</button></div></div> : <ConnectedChat sidebarControls={sidebarControls} onOpenGit={openGitPanel} session={activeSession} isDraft={isDraft} onCreateDraftSession={isDraft ? createDraftSession : undefined} onCommitDraftSession={isDraft ? commitDraftSession : undefined} onGroups={showGroups} onRenameSession={() => activeSession && setSessionDialog(activeSession)} onArchiveSession={() => archiveSession()} onDeleteSession={() => activeSession && setDeleteSession(activeSession)} onGroupUpdated={updated => setGroups(current => current.map(g => g.id === updated.id ? updated : g))} sessionSaving={sessionSaving} key={key} scope={scope} scopeKey={key} title={title} group={group} project={project} agent={selectedAgent} onAgent={selectExecutionAgent} snapshot={visibleSnapshot} probes={probesByAgent} connectingByAgent={probingByAgent} onConnectAgent={id => void probeById(id, false)} modelDefaults={modelDefaults} onSaveModelDefault={handleSaveModelDefault} onInvite={() => group && openGroupDialog(group)} onSettings={() => setSettings(true)} onRefresh={refreshCurrent} notify={notify} />}</main></>}</div>
+    </aside>)}{showSessionSidebar && inAgent && <SessionSidebar key={`agent:${selectedAgent}`} sessions={agentSessions} selected={isAgentDraft ? undefined : privateSession} isDraft={isAgentDraft} loading={privateSessionsLoading} saving={sessionSaving} searchPlaceholder={`搜索 ${agentName(selectedAgent)} 会话`} bottomNote="会话独立 · 上下文隔离" onCollapse={() => toggleSessionsSidebar(true)} onRename={renameSessionInline} onArchive={archiveSession} onDelete={setDeleteSession} onSelect={selectPrivateSession} onCreate={startNewSession} resizing={resizingSidebar === "session"} onResizeStart={event => startSidebarResize("session", event)} onResizeReset={() => resetSidebarWidth("session")} />}<main className="conversation-workspace">{!showingChat && sidebarControls && <div className="workspace-collapsed-bar">{sidebarControls}</div>}{!desktop && <div className="preview-notice">浏览器预览<span>Agent 执行与项目目录选择请使用桌面版。</span></div>}{error && <div className="global-error" role="alert"><span>{error}</span><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError(null)}><Icon name="close" size={16} /></button></div>}{isWorkspaceWaiting ? <div className="loading-conversation"><span className="small-spinner" />{inGroup || inAgent || inProject ? (sessionsLoading || privateSessionsLoading || projectSessionsLoading) ? "正在读取会话…" : "请选择或新建会话" : checkingAgents || discovering ? "正在连接本机已安装的 Agent…" : "正在打开你的工作台…"}</div> : !selectedExists ? <div className="conversation-welcome"><div className="welcome-mark"><Icon name="spark" size={37}/></div><h2>还没有已连接的 Agent</h2><p>在设置中自动检测并连接本机已安装的 Agent，或手动添加一位 Agent 后开始对话。</p><div className="pairing-actions"><button className="primary" disabled={discovering} onClick={()=>void discoverLocalAgents(true)}>{discovering ? "正在检测本机 Agent…" : "自动检测并连接"}</button><button className="outline-button" onClick={()=>setPairing(true)}><Icon name="plus" size={16}/>手动添加 Agent</button></div></div> : <ConnectedChat sidebarControls={sidebarControls} onOpenGit={openGitPanel} session={activeSession} isDraft={isDraft} onCreateDraftSession={isDraft ? createDraftSession : undefined} onCommitDraftSession={isDraft ? commitDraftSession : undefined} onGroups={showGroups} onRenameSession={() => activeSession && setSessionDialog(activeSession)} onArchiveSession={() => archiveSession()} onDeleteSession={() => activeSession && setDeleteSession(activeSession)} onGroupUpdated={updated => setGroups(current => current.map(g => g.id === updated.id ? updated : g))} sessionSaving={sessionSaving} key={key} scope={scope} scopeKey={key} title={title} group={group} project={project} agent={selectedAgent} onAgent={selectExecutionAgent} snapshot={visibleSnapshot} probes={probesByAgent} connectingByAgent={probingByAgent} onConnectAgent={id => void probeById(id, false)} modelDefaults={modelDefaults} onSaveModelDefault={handleSaveModelDefault} onInvite={() => group && openGroupDialog(group)} onSettings={() => setSettings(true)} onRefresh={refreshCurrent} notify={notify} />}</main></>}</div>
     {groupDialog && <GroupDialog initialDelete={groupDialog !== "new" && groupDialogDelete} key={groupDialog === "new" ? "new" : groupDialog.id} existing={groupDialog === "new" ? undefined : groupDialog} projects={projects} onClose={() => setGroupDialog(null)} onDeleted={groupDeleted} onSaved={saved => { setGroups(current => [saved, ...current.filter(g => g.id !== saved.id)]); openGroup(saved.id); setGroupDialog(null); notify(groupDialog === "new" ? `已创建「${saved.name}」` : "群设置已保存"); }} />}
-    {sessionDialog && (group || inAgent || (inProject && project)) && <SessionDialog key={sessionDialog.id} groupId={group?.id} projectId={inProject ? project?.id : undefined} agentId={group || inProject ? undefined : selectedAgent} existing={sessionDialog} onClose={() => setSessionDialog(null)} onSaved={saved => { if ("group_id" in saved) { sessionsRevision.current += 1; setSessions(current => current.map(s => s.id === saved.id ? saved : s)); } else if ("project_id" in saved) { projectSessionsRevisions.current[saved.project_id] = (projectSessionsRevisions.current[saved.project_id] ?? 0) + 1; setProjectSessionsByProject(current => ({ ...current, [saved.project_id]: (current[saved.project_id] ?? []).map(s => s.id === saved.id ? saved : s) })); } else { privateSessionsRevision.current += 1; setPrivateSessions(current => current.map(s => s.id === saved.id ? saved : s)); } setSessionDialog(null); notify("会话名称已更新"); }} />}
+    {sessionDialog && (group || inAgent || (inProject && project)) && <SessionDialog key={sessionDialog.id} groupId={group?.id} projectId={inProject ? project?.id : undefined} agentId={group || inProject ? undefined : selectedAgent} existing={sessionDialog} onClose={() => setSessionDialog(null)} onSaved={saved => { if ("group_id" in saved) { groupSessionsRevisions.current[saved.group_id] = (groupSessionsRevisions.current[saved.group_id] ?? 0) + 1; setGroupSessionsByGroup(current => ({ ...current, [saved.group_id]: (current[saved.group_id] ?? []).map(s => s.id === saved.id ? saved : s) })); } else if ("project_id" in saved) { projectSessionsRevisions.current[saved.project_id] = (projectSessionsRevisions.current[saved.project_id] ?? 0) + 1; setProjectSessionsByProject(current => ({ ...current, [saved.project_id]: (current[saved.project_id] ?? []).map(s => s.id === saved.id ? saved : s) })); } else { privateSessionsRevision.current += 1; setPrivateSessions(current => current.map(s => s.id === saved.id ? saved : s)); } setSessionDialog(null); notify("会话名称已更新"); }} />}
     {pendingProjectPath && <Dialog title="添加本地项目" onClose={() => { if (!adding) { setPendingProjectPath(null); setPendingProjectName(""); setPendingProjectError(null); } }}>
       <form onSubmit={event => { event.preventDefault(); void confirmAddProject(); }}>
         <p className="project-path-preview" title={pendingProjectPath}>{pendingProjectPath}</p>
