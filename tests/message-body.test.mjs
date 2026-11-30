@@ -145,3 +145,44 @@ test("renders agentcrew-dispatch blocks as visible handoff cards", () => {
   assert.match(html, /完成后回传验收/);
   assert.match(html, /修改 UsageDashboard\.tsx 为折线图/);
 });
+
+test("does not treat single tildes as strikethrough in Markdown mode", () => {
+  const html = render("nangua@kocotree:~$ docker inspect app\nnangua@kocotree:~$\n\n~~真实删除线~~");
+  assert.doesNotMatch(html, /<del>[^<]*docker inspect/);
+  assert.ok(html.includes("<del>真实删除线</del>"), html);
+});
+
+test("renders user messages as plain text while preserving reply quotes, attachments, mentions, skills and fenced code", () => {
+  const renderUser = (text, props = {}) =>
+    renderToStaticMarkup(createElement(MessageBody, { text, plainUser: true, ...props }));
+
+  const shellPrompt = [
+    "nangua@kocotree:~$ docker logs \\",
+    "> --since '2026-11-30T09:35:00+08:00' \\",
+    "> --until '2026-11-30T10:10:00+08:00'",
+    "# comment",
+    "*not italic* ~~not del~~",
+    "nangua@kocotree:~$",
+  ].join("\n");
+  const shellHtml = renderUser(shellPrompt);
+  assert.doesNotMatch(shellHtml, /<blockquote>|<h1>|<em>|<del>/);
+  assert.ok(shellHtml.includes("&gt; --since &#x27;2026-11-30T09:35:00+08:00&#x27;"));
+  assert.ok(shellHtml.includes("# comment"));
+
+  const attachmentId = "00000000-0000-4000-8000-000000000009";
+  const richUser = [
+    "> 回复 Codex：检查一下日志",
+    "",
+    "@Codex 用 /review 看这段：",
+    "```bash",
+    "echo ok",
+    "```",
+    `![shot.png](ai-gent-attachment:${attachmentId})`,
+  ].join("\n");
+  const richHtml = renderUser(richUser);
+  assert.match(richHtml, /<blockquote><p>回复 Codex：检查一下日志<\/p><\/blockquote>/);
+  assert.match(richHtml, /class="message-mention"[^>]*>@Codex<\/span>/);
+  assert.match(richHtml, /class="message-skill"[^>]*>\/review<\/span>/);
+  assert.match(richHtml, /class="message-code-block"/);
+  assert.match(richHtml, /正在读取图片/);
+});

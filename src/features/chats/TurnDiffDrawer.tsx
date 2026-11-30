@@ -358,7 +358,7 @@ function FileCodePreview({
           </div>
         )}
         <div className="message-body file-markdown-body">
-          <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+          <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }]]} components={markdownComponents}>
             {file.contents}
           </Markdown>
         </div>

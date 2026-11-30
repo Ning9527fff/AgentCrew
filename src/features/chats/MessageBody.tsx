@@ -1,6 +1,6 @@
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Children, isValidElement, memo, useCallback, useEffect, useMemo, useState, type ClipboardEvent, type ComponentProps, type ReactNode } from "react";
+import { Fragment, Children, isValidElement, memo, useCallback, useEffect, useMemo, useState, type ClipboardEvent, type ComponentProps, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import LocalFileLink from "./LocalFileLink";
@@ -10,6 +10,7 @@ import { desktop, useAgents } from "./api";
 import { serializeMarkdownSelection, useCopyToClipboard } from "./clipboard";
 import { highlightCode, highlightCodeSync } from "./code-highlight";
 import { remarkMentions, remarkSkills } from "./mention-markdown";
+import { parseUserMessage, tokenizeUserText } from "./user-message";
 
 const localImage = /^ai-gent-image:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const localAttachment = /^ai-gent-attachment:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
@@ -280,18 +281,21 @@ function MarkdownCodeBlock({
 export default memo(function MessageBody({
   text,
   members,
+  plainUser = false,
   onOpenFile,
   workspacePath,
   onNotify,
 }: {
   text: string;
   members?: string[];
+  plainUser?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   workspacePath?: string;
   onNotify?: (message: string) => void;
 }) {
   const registry = useAgents();
   const mentionAgents = members ? registry.filter(agent => members.includes(agent.id)) : registry;
+  const userBlocks = useMemo(() => (plainUser ? parseUserMessage(text) : null), [plainUser, text]);
   const handleCopy = useCallback((event: ClipboardEvent<HTMLDivElement>) => {
     const markdown = serializeMarkdownSelection(event.currentTarget);
     if (!markdown) return;
@@ -365,7 +369,65 @@ export default memo(function MessageBody({
     }),
     [onOpenFile, workspacePath, onNotify],
   );
-  return <div className="message-body" onCopy={handleCopy}><Markdown remarkPlugins={[remarkGfm, [remarkSkills, { source: text }], [remarkMentions, { agents: mentionAgents, source: text }]]} urlTransform={(url, key) => {
+  if (plainUser && userBlocks) {
+    return (
+      <div className="message-body">
+        {userBlocks.map((block, blockIndex) => {
+          if (block.type === "reply") {
+            return <blockquote key={`reply-${blockIndex}`}><p>{block.text}</p></blockquote>;
+          }
+          if (block.type === "code") {
+            return (
+              <MarkdownCodeBlock
+                key={`code-${blockIndex}`}
+                language={block.language}
+                code={block.code}
+                preProps={{}}
+                onNotify={onNotify}
+              >
+                <code className={block.language ? `language-${block.language}` : undefined}>{block.code}</code>
+              </MarkdownCodeBlock>
+            );
+          }
+          const tokens = tokenizeUserText(block.text, text, block.offset, mentionAgents);
+          return (
+            <p key={`text-${blockIndex}`}>
+              {tokens.map((token, tokenIndex) => {
+                if (token.type === "text") {
+                  return <Fragment key={tokenIndex}>{token.value}</Fragment>;
+                }
+                if (token.type === "image") {
+                  return <LocalImage key={tokenIndex} id={token.id} alt={token.alt} command={token.command} />;
+                }
+                if (token.type === "skill") {
+                  return (
+                    <span
+                      key={tokenIndex}
+                      className="message-skill"
+                      data-skill={token.name}
+                      title={`技能：${token.name}`}
+                    >
+                      {token.value}
+                    </span>
+                  );
+                }
+                return (
+                  <span
+                    key={tokenIndex}
+                    className={`message-mention${token.self ? " message-mention-self" : ""}`}
+                    title={token.title}
+                  >
+                    {token.value}
+                  </span>
+                );
+              })}
+            </p>
+          );
+        })}
+      </div>
+    );
+  }
+  return <div className="message-body" onCopy={handleCopy}><Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], [remarkSkills, { source: text }], [remarkMentions, { agents: mentionAgents, source: text }]]} urlTransform={(url, key) => {
     if (key === "src" && (
       localImage.test(url)
       || localAttachment.test(url)
