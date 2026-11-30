@@ -63,6 +63,73 @@ impl Runtime {
         usage
     }
 
+    /// Invoke Codex app-server native in-place compaction (`thread/compact/start`)
+    /// so the thread_id and runtime cache remain intact (aligned with T3 Code).
+    /// Returns `Ok(None)` when the conversation has no active Codex thread yet.
+    pub fn compact_thread(&self, store: &Store, conversation_id: &str) -> Result<Option<i64>, String> {
+        let _operation = self.operation.lock().map_err(|e| e.to_string())?;
+        let Some(existing) = session(store, conversation_id)? else {
+            return Ok(None);
+        };
+        if active(existing["status"].as_str().unwrap_or("")) {
+            return Err("当前会话仍在执行，无法整理上下文。".into());
+        }
+        let thread = existing["thread_id"].as_str().unwrap_or("").to_owned();
+        if thread.is_empty() || thread.starts_with("pending:") {
+            return Ok(None);
+        }
+        let root = store.conversation_root(conversation_id)?;
+        let client = ensure_client(&self.client, store)?;
+        if !client.loaded.lock().unwrap().contains(&thread) {
+            let response = client.request(
+                "thread/resume",
+                json!({
+                    "threadId": thread,
+                    "cwd": root,
+                    "modelProvider": existing["provider"],
+                    "sandbox": "danger-full-access",
+                    "approvalPolicy": "never"
+                }),
+            )?;
+            validate_context(&response, &root)?;
+            if response["modelProvider"] != existing["provider"] {
+                return Err("恢复会话的模型服务不一致".into());
+            }
+            client.loaded.lock().unwrap().insert(thread.clone());
+        }
+
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        client
+            .compact_waiters
+            .lock()
+            .unwrap()
+            .insert(thread.clone(), tx);
+
+        if let Err(err) = client.request_with_timeout(
+            "thread/compact/start",
+            json!({ "threadId": thread }),
+            Duration::from_secs(30),
+        ) {
+            client.compact_waiters.lock().unwrap().remove(&thread);
+            return Err(err);
+        }
+
+        let wait_result = match rx.recv_timeout(Duration::from_secs(90)) {
+            Ok(outcome) => outcome,
+            Err(_) => Err("等待 Codex 原生压缩完成超时".into()),
+        };
+        client.compact_waiters.lock().unwrap().remove(&thread);
+        wait_result?;
+
+        let post_tokens = client
+            .token_usage
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&thread).map(|u| u.total_tokens))
+            .unwrap_or(0);
+        Ok(Some(post_tokens))
+    }
+
     fn client(&self, store: &Store) -> Result<Arc<Client>, String> {
         ensure_client(&self.client, store)
     }

@@ -27,6 +27,20 @@ pub fn current_compacting_agent(conversation_id: &str) -> Option<String> {
         .and_then(|g| g.get(conversation_id).cloned())
 }
 
+pub fn set_compacting(conversation_id: &str, agent_id: &str) {
+    if let Ok(mut guard) = compacting_map().lock() {
+        guard.insert(conversation_id.to_owned(), agent_id.to_owned());
+    }
+    crate::events::emit_conversation_sync(conversation_id);
+}
+
+pub fn clear_compacting(conversation_id: &str) {
+    if let Ok(mut guard) = compacting_map().lock() {
+        guard.remove(conversation_id);
+    }
+    crate::events::emit_conversation_sync(conversation_id);
+}
+
 pub fn take_pending_rollover_context(conversation_id: &str, agent_id: &str) -> Option<String> {
     rollover_map()
         .lock()
@@ -231,21 +245,15 @@ fn clear_runtime_thread_id(
     let table = agents::session_table(&kind)?;
     let runtime = agents::binding(store, agent_id, conversation_id)?;
     let connection = store.connect()?;
-    if kind == "codex" {
-        connection
-            .execute(
-                &format!("UPDATE {table} SET thread_id=NULL WHERE conversation_id=?1"),
-                [&runtime],
-            )
-            .map_err(|e| e.to_string())?;
-    } else {
-        connection
-            .execute(
-                &format!("UPDATE {table} SET thread_id=NULL WHERE conversation_id=?1"),
-                [&runtime],
-            )
-            .map_err(|e| e.to_string())?;
-    }
+    // All provider session tables define `thread_id TEXT NOT NULL UNIQUE`, so
+    // resetting the underlying runtime thread must remove the row rather than
+    // setting `thread_id = NULL`.
+    connection
+        .execute(
+            &format!("DELETE FROM {table} WHERE conversation_id=?1"),
+            [&runtime],
+        )
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -316,6 +324,57 @@ pub fn compact_or_rollover(
     crate::events::emit_conversation_sync(conversation_id);
 
     let result = (|| -> Result<CompactResult, String> {
+        // Align with T3 Code: prefer provider-native in-place compaction when
+        // available (e.g. Codex `thread/compact/start`) so the underlying
+        // thread_id and runtime cache stay intact.
+        let kind = agents::provider(store, agent_id)?;
+        if kind == "codex" {
+            if let Some(codex_rt) = app.and_then(|h| h.try_state::<crate::codex::Runtime>()) {
+                let runtime_conv = agents::binding(store, agent_id, conversation_id)?;
+                match codex_rt.compact_thread(store, &runtime_conv) {
+                    Ok(Some(native_post_tokens)) => {
+                        connection
+                            .execute(
+                                "INSERT INTO context_governance_state(conversation_id, agent_id, last_compacted_sequence, last_compacted_at)
+                                 VALUES(?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+                                 ON CONFLICT(conversation_id, agent_id) DO UPDATE SET
+                                   last_compacted_sequence=excluded.last_compacted_sequence,
+                                   last_compacted_at=excluded.last_compacted_at",
+                                params![conversation_id, agent_id, current_seq],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let notice = if pre_tokens > 0 && native_post_tokens > 0 {
+                            format!(
+                                "已通过 Codex 原生压缩整理上下文 · {} → {} tokens（会话上下文已连续保留）",
+                                format_tokens(pre_tokens),
+                                format_tokens(native_post_tokens)
+                            )
+                        } else {
+                            "已通过 Codex 原生压缩整理上下文（会话上下文已连续保留）".to_owned()
+                        };
+                        connection
+                            .execute(
+                                "INSERT INTO codex_messages(conversation_id, item_id, role, text) VALUES(?1, ?2, 'system', ?3)",
+                                params![conversation_id, format!("compact-{}", uuid::Uuid::new_v4()), notice],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        return Ok(CompactResult {
+                            compacted: true,
+                            pre_tokens,
+                            post_tokens: native_post_tokens,
+                            mode: "native_compact".to_owned(),
+                            message: notice,
+                        });
+                    }
+                    Err(err) if err.contains("仍在执行") => return Err(err),
+                    Ok(None) | Err(_) => {
+                        // Fall back to client-side rollover when no Codex thread exists yet
+                        // or when the installed Codex CLI does not support native compaction.
+                    }
+                }
+            }
+        }
+
         let (max_seq, summary) = build_structured_summary(store, conversation_id, None)?;
         connection
             .execute(

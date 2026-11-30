@@ -4,6 +4,7 @@ pub(super) struct Client {
     pub(super) child: Mutex<Child>,
     pub(super) input: Mutex<ChildStdin>,
     pub(super) pending: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
+    pub(super) compact_waiters: Mutex<HashMap<String, mpsc::Sender<Result<(), String>>>>,
     pub(super) approvals: Mutex<HashMap<String, Value>>,
     pub(super) loaded: Mutex<HashSet<String>>,
     pub(super) token_usage: Mutex<HashMap<String, LiveTokenUsage>>,
@@ -43,6 +44,7 @@ impl Client {
             child: Mutex::new(child),
             input: Mutex::new(input),
             pending: Mutex::new(HashMap::new()),
+            compact_waiters: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashSet::new()),
             token_usage: Mutex::new(HashMap::new()),
@@ -252,13 +254,77 @@ impl Client {
             )
             .ok();
         let conversation_id = current.as_ref().map(|(cid, _, _)| cid.clone());
+        let awaiting_compact = self
+            .compact_waiters
+            .lock()
+            .unwrap()
+            .contains_key(thread);
+        if method == "thread/compacted" {
+            if let Some(waiter) = self.compact_waiters.lock().unwrap().remove(thread) {
+                let _ = waiter.send(Ok(()));
+            }
+            if let Some(cid) = conversation_id.as_deref() {
+                crate::context_governance::clear_compacting(cid);
+            }
+            return Ok(());
+        }
+        if matches!(method, "item/started" | "item/completed")
+            && p["item"]["type"].as_str() == Some("contextCompaction")
+        {
+            if method == "item/started" {
+                if let Some(cid) = conversation_id.as_deref() {
+                    crate::context_governance::set_compacting(cid, "codex");
+                }
+            } else {
+                if let Some(waiter) = self.compact_waiters.lock().unwrap().remove(thread) {
+                    let _ = waiter.send(Ok(()));
+                }
+                if let Some(cid) = conversation_id.as_deref() {
+                    crate::context_governance::clear_compacting(cid);
+                }
+            }
+            return Ok(());
+        }
+        if awaiting_compact {
+            match method {
+                "turn/started" => return Ok(()),
+                "turn/completed" => {
+                    if let Some(waiter) = self.compact_waiters.lock().unwrap().remove(thread) {
+                        if p["turn"]["status"].as_str() == Some("completed") {
+                            let _ = waiter.send(Ok(()));
+                        } else {
+                            let msg = p["turn"]["error"]["message"]
+                                .as_str()
+                                .unwrap_or("Codex 原生压缩未完成")
+                                .to_owned();
+                            let _ = waiter.send(Err(msg));
+                        }
+                    }
+                    return Ok(());
+                }
+                "error" => {
+                    if let Some(waiter) = self.compact_waiters.lock().unwrap().remove(thread) {
+                        let msg = p["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex 原生压缩出错")
+                            .to_owned();
+                        let _ = waiter.send(Err(msg));
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if let Some((_, current_turn, status)) = current {
             let incoming = p["turnId"].as_str().or_else(|| p["turn"]["id"].as_str());
             if method == "turn/started" {
                 if status != "starting" {
                     return Ok(());
                 }
-            } else if incoming.is_some() && incoming != current_turn.as_deref() {
+            } else if method != "thread/tokenUsage/updated"
+                && incoming.is_some()
+                && incoming != current_turn.as_deref()
+            {
                 return Ok(());
             }
         }
@@ -521,6 +587,9 @@ impl Client {
             return;
         }
         for (_, send) in self.pending.lock().unwrap().drain() {
+            let _ = send.send(Err(error.to_owned()));
+        }
+        for (_, send) in self.compact_waiters.lock().unwrap().drain() {
             let _ = send.send(Err(error.to_owned()));
         }
         let threads: Vec<String> = self.loaded.lock().unwrap().iter().cloned().collect();
