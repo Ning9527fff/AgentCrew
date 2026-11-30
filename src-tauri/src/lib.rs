@@ -20,6 +20,7 @@ mod images;
 mod lifecycle;
 mod local_files;
 mod model_defaults;
+mod notifications;
 mod pairing;
 mod private_sessions;
 mod process;
@@ -219,7 +220,10 @@ pub fn run() {
             wiki::wiki_binding_set,
             wiki::wiki_search,
             wiki::wiki_read_doc,
-            wiki::wiki_archive_note
+            wiki::wiki_archive_note,
+            notifications::notification_settings_get,
+            notifications::notification_settings_set,
+            notifications::notification_test
         ])
         .build(tauri::generate_context!())
         .expect("AgentCrew 启动失败，请检查本地数据目录和桌面运行环境")

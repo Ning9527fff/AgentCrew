@@ -224,15 +224,36 @@ impl Client {
                     }
                     return self.write(json!({"id":id,"result":{"decision":"decline"}}));
                 }
+                let approval_key = uuid::Uuid::new_v4().to_string();
+                let cid: Option<String> = connection
+                    .query_row(
+                        "SELECT conversation_id FROM codex_sessions WHERE thread_id=?1",
+                        [p["threadId"].as_str().unwrap_or("")],
+                        |row| row.get(0),
+                    )
+                    .ok();
                 self.approvals
                     .lock()
                     .unwrap()
-                    .insert(uuid::Uuid::new_v4().to_string(), message.clone());
+                    .insert(approval_key.clone(), message.clone());
                 self.update_status(
                     p["threadId"].as_str().unwrap_or(""),
                     "waiting_approval",
                     None,
                 )?;
+                if let Some(cid) = cid.as_deref() {
+                    let store = Store {
+                        path: self.database.clone(),
+                    };
+                    crate::notifications::notify_approval_needed(
+                        &store,
+                        cid,
+                        cid,
+                        "codex",
+                        &approval_key,
+                        method == "item/tool/requestUserInput",
+                    );
+                }
             } else {
                 self.write(json!({"id":id,"error":{"code":-32601,"message":"AgentCrew does not support this request"}}))?;
             }
@@ -578,8 +599,10 @@ impl Client {
             )
             .ok();
         let tx = connection.transaction().map_err(|e| e.to_string())?;
+        let mut transitioned_from_active = false;
         if matches!(status, "completed" | "cancelled" | "failed" | "interrupted") {
-            tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text) SELECT conversation_id,?2,'task_end',?3 FROM codex_sessions WHERE thread_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')", params![thread, uuid::Uuid::new_v4().to_string(), status]).map_err(|e| e.to_string())?;
+            let inserted = tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text) SELECT conversation_id,?2,'task_end',?3 FROM codex_sessions WHERE thread_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')", params![thread, uuid::Uuid::new_v4().to_string(), status]).map_err(|e| e.to_string())?;
+            transitioned_from_active = inserted > 0;
         }
         tx.execute(
             "UPDATE codex_sessions SET status=?2,error=?3 WHERE thread_id=?1",
@@ -588,14 +611,14 @@ impl Client {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         if let Some(cid) = conversation_id.as_deref() {
+            let store = Store {
+                path: self.database.clone(),
+            };
             if matches!(status, "completed" | "cancelled" | "failed" | "interrupted") {
-                crate::git::finish_turn_snapshot(
-                    &Store {
-                        path: self.database.clone(),
-                    },
-                    cid,
-                    "codex",
-                );
+                crate::git::finish_turn_snapshot(&store, cid, "codex");
+                if transitioned_from_active {
+                    crate::notifications::notify_turn_finished(&store, cid, cid, "codex", status, error);
+                }
             }
             crate::events::emit_conversation_sync(cid);
         }

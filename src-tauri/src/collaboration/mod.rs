@@ -149,7 +149,17 @@ fn change(store: &Store, task: &Task, status: &str, reason: &str) -> Result<(), 
         tx.execute("UPDATE group_task_inputs SET status='cancelled' WHERE task_id=?1 AND status IN ('queued','selected')", [&task.id]).map_err(|e| e.to_string())?;
     }
     note(&tx, &task.conversation_id, reason)?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    if task.status != status {
+        crate::notifications::notify_group_task_state(
+            store,
+            &task.conversation_id,
+            &task.id,
+            status,
+            reason,
+        );
+    }
+    Ok(())
 }
 
 pub fn recover(store: &Store) -> Result<(), String> {

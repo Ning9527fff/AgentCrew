@@ -803,6 +803,15 @@ fn dispatch_task(
         crate::events::emit_conversation_sync(conv_id);
     }
     crate::events::emit_schedules_sync();
+    if run_status == "failed" {
+        crate::notifications::notify_schedule_failed(
+            store,
+            &task.id,
+            &task.name,
+            conversation_id.as_deref(),
+            error.as_deref().unwrap_or("执行失败"),
+        );
+    }
 
     ScheduledTaskRun {
         id: run_id,

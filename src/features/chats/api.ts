@@ -348,6 +348,26 @@ export const compactContext = (params: { agent: string; projectId?: string | nul
   invoke<CompactResult>("context_compact", params);
 export const getAutoCompactContext = () => invoke<boolean>("context_auto_compact_get");
 export const setAutoCompactContext = (enabled: boolean) => invoke<void>("context_auto_compact_set", { enabled });
+
+export type NotificationMode = "off" | "background" | "always";
+
+export interface NotificationSettings {
+  mode: NotificationMode;
+  sound: boolean;
+  on_approval: boolean;
+}
+
+export const getNotificationSettings = () =>
+  invoke<NotificationSettings>("notification_settings_get");
+
+export const setNotificationSettings = (settings: NotificationSettings) =>
+  invoke<NotificationSettings>("notification_settings_set", {
+    mode: settings.mode,
+    sound: settings.sound,
+    onApproval: settings.on_approval,
+  });
+
+export const testNotification = () => invoke<void>("notification_test");
 export const forkConversation = (params: { agent: string; projectId?: string | null; groupId?: string | null; sessionId?: string | null; upToMessageId?: string | null }) =>
   invoke<ForkResult>("conversation_fork", params);
 export const probeAgent = (agent: string) => invoke<Probe>("agent_probe", { agent });

@@ -53,6 +53,7 @@ export function GroupTreeList({
   onlyRunning,
   showArchived,
   saving,
+  unreadByConversation,
   onToggleExpand,
   onToggleShowAll,
   onSelectGroup,
@@ -78,6 +79,7 @@ export function GroupTreeList({
   onlyRunning: boolean;
   showArchived: boolean;
   saving: boolean;
+  unreadByConversation?: Record<string, "completed" | "failed" | "attention">;
   onToggleExpand: (groupId: string) => void;
   onToggleShowAll: (groupId: string) => void;
   onSelectGroup: (groupId: string) => void;
@@ -470,6 +472,11 @@ export function GroupTreeList({
                               <span className="project-session-spinner" title="正在处理" />
                             ) : isWaiting ? (
                               <span className="project-status-dot is-waiting" title={groupSessionWaitingLabel(session.status)} />
+                            ) : unreadByConversation?.[session.id] ? (
+                              <span
+                                className={`session-unread-dot is-${unreadByConversation[session.id]}`}
+                                title={unreadByConversation[session.id] === "failed" ? "执行失败" : unreadByConversation[session.id] === "attention" ? "等待你处理" : "有新完成结果"}
+                              />
                             ) : session.is_scheduled ? (
                               <span className="project-tree-session-icon" title="定时任务会话">
                                 <Icon name="clock" size={13} />
@@ -605,7 +612,7 @@ export function GroupHub({ groups, projects, onSelect, onCreate }: { groups: Gro
   </div></section>;
 }
 
-export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDraft = false, loading, saving, searchPlaceholder = "搜索本群会话", bottomNote = "会话独立 · 项目共享", onSelect, onCreate, onRename, onArchive, onDelete, onCollapse, resizing, onResizeStart, onResizeReset }: { sessions: T[]; selected?: T; isDraft?: boolean; loading: boolean; saving: boolean; searchPlaceholder?: string; bottomNote?: string; onSelect: (session: T) => void; onCreate: () => void; onRename: (session: T, nextName: string) => Promise<void>; onArchive: (session: T) => void; onDelete: (session: T) => void; onCollapse?: () => void; resizing?: boolean; onResizeStart?: (event: ReactMouseEvent<HTMLDivElement>) => void; onResizeReset?: () => void }) {
+export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDraft = false, loading, saving, unreadByConversation, searchPlaceholder = "搜索本群会话", bottomNote = "会话独立 · 项目共享", onSelect, onCreate, onRename, onArchive, onDelete, onCollapse, resizing, onResizeStart, onResizeReset }: { sessions: T[]; selected?: T; isDraft?: boolean; loading: boolean; saving: boolean; unreadByConversation?: Record<string, "completed" | "failed" | "attention">; searchPlaceholder?: string; bottomNote?: string; onSelect: (session: T) => void; onCreate: () => void; onRename: (session: T, nextName: string) => Promise<void>; onArchive: (session: T) => void; onDelete: (session: T) => void; onCollapse?: () => void; resizing?: boolean; onResizeStart?: (event: ReactMouseEvent<HTMLDivElement>) => void; onResizeReset?: () => void }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"active" | "scheduled" | "archived">(
     selected?.archived ? "archived" : selected?.is_scheduled ? "scheduled" : "active",
@@ -741,7 +748,7 @@ export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDr
           ) : (
             <button className="session-select" aria-pressed={selected?.id === session.id} onClick={() => { setMenu(null); onSelect(session); }} onDoubleClick={() => { if (!saving) startInlineRename(session); }}>
               <span className="session-icon"><Icon name={session.is_scheduled ? "clock" : "chat"} size={15} /></span>
-              <span className="session-copy"><strong title={`${session.name}（双击可重命名）`}>{session.name}</strong><small>{preview(session)}</small></span>
+              <span className="session-copy"><strong title={`${session.name}（双击可重命名）`}>{unreadByConversation?.[session.id] && <span className={`session-unread-dot is-${unreadByConversation[session.id]}`} aria-label="有未读完成结果" />}{session.name}</strong><small>{preview(session)}</small></span>
               <time>{time(session.updated_at ?? session.created_at)}</time>
             </button>
           )}

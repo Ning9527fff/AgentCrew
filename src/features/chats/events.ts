@@ -3,6 +3,16 @@ import { desktop, running, type Message, type Snapshot } from "./api";
 
 export const STREAM_EVENT = "agentcrew:stream";
 export const SYNC_EVENT = "agentcrew:sync";
+export const NOTIFICATION_EVENT = "agentcrew:notification";
+
+export interface NotificationEvent {
+  id: string;
+  kind: "completed" | "failed" | "approval" | "user_input" | "review" | "blocked" | "schedule_failed" | string;
+  title: string;
+  body: string;
+  conversation_id?: string;
+  agent?: string;
+}
 
 export interface StreamDelta {
   conversation_id: string;
@@ -284,5 +294,24 @@ export function subscribeRealtimeEvents(handlers: RealtimeHandlers): () => void 
     }
     unlistenStream?.();
     unlistenSync?.();
+  };
+}
+
+export function subscribeNotifications(onNotification: (event: NotificationEvent) => void): () => void {
+  if (!desktop) {
+    return () => {};
+  }
+  let disposed = false;
+  let unlisten: UnlistenFn | null = null;
+  void listen<NotificationEvent>(NOTIFICATION_EVENT, event => {
+    if (disposed || !event.payload) return;
+    onNotification(event.payload);
+  }).then(fn => {
+    if (disposed) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
   };
 }

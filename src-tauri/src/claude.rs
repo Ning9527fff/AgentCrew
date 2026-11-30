@@ -217,6 +217,7 @@ fn set_status(
     if changed > 0 {
         if matches!(status, "completed" | "failed" | "interrupted" | "cancelled") {
             crate::git::finish_turn_snapshot(store, conversation, "claude");
+            crate::notifications::notify_turn_finished(store, conversation, &logical_cid, "claude", status, error);
         }
         crate::events::emit_conversation_sync(&logical_cid);
     }

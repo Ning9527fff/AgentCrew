@@ -7,6 +7,7 @@ use tauri::Emitter;
 
 pub const STREAM_EVENT: &str = "agentcrew:stream";
 pub const SYNC_EVENT: &str = "agentcrew:sync";
+pub const NOTIFICATION_EVENT: &str = "agentcrew:notification";
 
 const STREAM_FLUSH_WINDOW: Duration = Duration::from_millis(30);
 const MAX_PENDING_DELTAS: usize = 32;
@@ -38,6 +39,18 @@ pub struct SyncEvent {
     pub group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotificationEvent {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 struct PendingState {
@@ -216,6 +229,17 @@ pub fn emit_private_sessions_sync(agent_id: Option<&str>) {
 
 pub fn emit_schedules_sync() {
     emit_sync(&["schedules"], None, None, None);
+}
+
+pub fn app_handle() -> Option<tauri::AppHandle> {
+    HUB.get().map(|hub| hub.app.clone())
+}
+
+pub fn emit_notification(event: NotificationEvent) {
+    let Some(hub) = HUB.get() else {
+        return;
+    };
+    let _ = hub.app.emit(NOTIFICATION_EVENT, event);
 }
 
 #[cfg(test)]

@@ -588,16 +588,28 @@ impl Client {
                 self.approvals
                     .lock()
                     .map_err(|e| e.to_string())?
-                    .insert(key, message);
+                    .insert(key.clone(), message);
+                let store = Store {
+                    path: self.database.clone(),
+                };
                 set_status(
-                    &Store {
-                        path: self.database.clone(),
-                    },
+                    &store,
                     &self.conversation,
                     &self.turn_id.lock().map_err(|e| e.to_string())?,
                     "waiting_approval",
                     None,
                 )?;
+                if let Ok(conn) = store.connect() {
+                    let logical_cid = logical_conversation(&conn, &self.conversation);
+                    crate::notifications::notify_approval_needed(
+                        &store,
+                        &self.conversation,
+                        &logical_cid,
+                        "gemini",
+                        &key,
+                        false,
+                    );
+                }
                 return Ok(());
             }
             return self.write(json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Client capability not supported; request denied"}}));
@@ -868,6 +880,7 @@ fn set_status(
     if changed > 0 {
         if matches!(status, "completed" | "failed" | "interrupted" | "cancelled") {
             crate::git::finish_turn_snapshot(store, conversation, "gemini");
+            crate::notifications::notify_turn_finished(store, conversation, &logical_cid, "gemini", status, error);
         }
         crate::events::emit_conversation_sync(&logical_cid);
     }

@@ -62,6 +62,7 @@ export default function ProjectList({
   onlyRunning,
   showArchived,
   saving,
+  unreadByConversation,
   onToggleExpand,
   onToggleShowAll,
   onSelectProject,
@@ -87,6 +88,7 @@ export default function ProjectList({
   onlyRunning: boolean;
   showArchived: boolean;
   saving: boolean;
+  unreadByConversation?: Record<string, "completed" | "failed" | "attention">;
   onToggleExpand: (projectId: string) => void;
   onToggleShowAll: (projectId: string) => void;
   onSelectProject: (projectId: string) => void;
@@ -595,6 +597,11 @@ export default function ProjectList({
                               <span className="project-session-spinner" title="正在执行" />
                             ) : isWaiting ? (
                               <span className="project-status-dot is-waiting" title="待确认" />
+                            ) : unreadByConversation?.[session.id] ? (
+                              <span
+                                className={`session-unread-dot is-${unreadByConversation[session.id]}`}
+                                title={unreadByConversation[session.id] === "failed" ? "执行失败" : unreadByConversation[session.id] === "attention" ? "等待你处理" : "有新完成结果"}
+                              />
                             ) : session.is_scheduled ? (
                               <span className="project-tree-session-icon" title="定时任务会话">
                                 <Icon name="clock" size={13} />

@@ -669,10 +669,11 @@ fn set_status(
     tx.execute("UPDATE deepseek_sessions SET status=?2,error=?3 WHERE thread_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping') AND (?2!='completed' OR status='running')",params![thread,status,error]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     if let Some(cid) = conversation.as_deref() {
+        let logical_cid = logical_conversation(&connection, cid);
         if matches!(status, "completed" | "cancelled" | "failed" | "interrupted") {
             crate::git::finish_turn_snapshot(store, cid, "deepseek");
+            crate::notifications::notify_turn_finished(store, cid, &logical_cid, "deepseek", status, error);
         }
-        let logical_cid = logical_conversation(&connection, cid);
         crate::events::emit_conversation_sync(&logical_cid);
     }
     Ok(())

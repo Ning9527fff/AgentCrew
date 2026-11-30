@@ -6,7 +6,22 @@ import Icon from "../../components/Icon";
 import type { AppInfo } from "../projects/api";
 import UsageDashboard from "../usage/UsageDashboard";
 import type { UsageDashboardData } from "../usage/api";
-import { desktop, getAutoCompactContext, refreshAgents, setAutoCompactContext, type Agent, type DiscoveryItem, type Model, type Probe, type ProviderCapabilities } from "./api";
+import {
+  desktop,
+  getAutoCompactContext,
+  getNotificationSettings,
+  refreshAgents,
+  setAutoCompactContext,
+  setNotificationSettings,
+  testNotification,
+  type Agent,
+  type DiscoveryItem,
+  type Model,
+  type NotificationMode,
+  type NotificationSettings,
+  type Probe,
+  type ProviderCapabilities,
+} from "./api";
 import {
   findDirectModelDefault,
   type ModelDefaultScope,
@@ -109,13 +124,51 @@ export default function SettingsDialog({
   const [savingDefaultKey, setSavingDefaultKey] = useState<string | null>(null);
   const [autoCompact, setAutoCompact] = useState(true);
   const [savingAutoCompact, setSavingAutoCompact] = useState(false);
+  const [notifySettings, setNotifySettings] = useState<NotificationSettings>({
+    mode: "background",
+    sound: true,
+    on_approval: true,
+  });
+  const [savingNotify, setSavingNotify] = useState(false);
+  const [testingNotify, setTestingNotify] = useState(false);
 
   useEffect(() => {
     if (!desktop) return;
     void getAutoCompactContext()
       .then(v => setAutoCompact(v))
       .catch(() => {});
+    void getNotificationSettings()
+      .then(v => setNotifySettings(v))
+      .catch(() => {});
   }, []);
+
+  async function updateNotifySettings(patch: Partial<NotificationSettings>) {
+    const prev = notifySettings;
+    const next: NotificationSettings = { ...prev, ...patch };
+    setSavingNotify(true);
+    setNotifySettings(next);
+    try {
+      const saved = await setNotificationSettings(next);
+      setNotifySettings(saved);
+    } catch (err) {
+      setNotifySettings(prev);
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingNotify(false);
+    }
+  }
+
+  async function handleTestNotification() {
+    if (!desktop) return;
+    setTestingNotify(true);
+    try {
+      await testNotification();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingNotify(false);
+    }
+  }
 
   async function toggleAutoCompact(next: boolean) {
     setSavingAutoCompact(true);
@@ -301,6 +354,66 @@ export default function SettingsDialog({
                   onChange={e => void toggleAutoCompact(e.target.checked)}
                 />
               </label>
+
+              <div className="notification-settings-card" style={{ marginBottom: 12 }}>
+                <div className="notification-settings-head">
+                  <div className="defaults-follow-text">
+                    <strong>任务完成与审批提醒</strong>
+                    <small>当 Agent 完成回复、执行失败、群聊待验收或等待你审批/回答时，自动推送系统通知并在侧边栏标出未读红点。</small>
+                  </div>
+                  <button
+                    type="button"
+                    className="outline-button small"
+                    disabled={!desktop || testingNotify}
+                    onClick={() => void handleTestNotification()}
+                  >
+                    {testingNotify ? "已发送…" : "测试提醒"}
+                  </button>
+                </div>
+
+                <div className="notification-mode-row" role="radiogroup" aria-label="系统通知触发时机">
+                  {([
+                    { value: "background", label: "仅后台提醒（推荐）" },
+                    { value: "always", label: "总是提醒" },
+                    { value: "off", label: "关闭弹窗" },
+                  ] as { value: NotificationMode; label: string }[]).map(option => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={notifySettings.mode === option.value}
+                      className={`notification-mode-btn ${notifySettings.mode === option.value ? "active" : ""}`}
+                      disabled={!desktop || savingNotify}
+                      onClick={() => void updateNotifySettings({ mode: option.value })}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="notification-switches">
+                  <label className="notification-switch-row">
+                    <span>播放提示音</span>
+                    <input
+                      type="checkbox"
+                      className="defaults-switch"
+                      checked={notifySettings.sound}
+                      disabled={!desktop || savingNotify || notifySettings.mode === "off"}
+                      onChange={e => void updateNotifySettings({ sound: e.target.checked })}
+                    />
+                  </label>
+                  <label className="notification-switch-row">
+                    <span>等待审批 / 提问时提醒</span>
+                    <input
+                      type="checkbox"
+                      className="defaults-switch"
+                      checked={notifySettings.on_approval}
+                      disabled={!desktop || savingNotify || notifySettings.mode === "off"}
+                      onChange={e => void updateNotifySettings({ on_approval: e.target.checked })}
+                    />
+                  </label>
+                </div>
+              </div>
 
               <div className="defaults-scope-bar" role="tablist" aria-label="默认配置场景">
                 <button

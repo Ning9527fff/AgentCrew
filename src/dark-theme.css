@@ -739,3 +739,38 @@
 :root[data-theme="dark"] .turn-timeline-footer,
 :root[data-theme="dark"] .turn-timeline-time { color: #94a3b8; }
 :root[data-theme="dark"] .turn-timeline-group-badge { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; }
+
+/* Task completion & approval notifications (dark) */
+:root[data-theme="dark"] .notification-settings-card {
+  background: rgba(15, 23, 42, 0.72);
+  border-color: #334155;
+}
+:root[data-theme="dark"] .notification-mode-btn {
+  background: #0f172a;
+  border-color: #334155;
+  color: #cbd5e1;
+}
+:root[data-theme="dark"] .notification-mode-btn:hover:not(:disabled) {
+  border-color: #475569;
+  color: #f8fafc;
+}
+:root[data-theme="dark"] .notification-mode-btn.active {
+  border-color: #6366f1;
+  background: rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+}
+:root[data-theme="dark"] .notification-switch-row {
+  color: #cbd5e1;
+}
+:root[data-theme="dark"] .session-unread-dot.is-completed {
+  background: #60a5fa;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.24);
+}
+:root[data-theme="dark"] .session-unread-dot.is-attention {
+  background: #fbbf24;
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.24);
+}
+:root[data-theme="dark"] .session-unread-dot.is-failed {
+  background: #f87171;
+  box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.24);
+}
