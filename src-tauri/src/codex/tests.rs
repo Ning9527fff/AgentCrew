@@ -26,6 +26,7 @@
             input: Mutex::new(child.stdin.take().unwrap()),
             child: Mutex::new(child),
             pending: Mutex::new(HashMap::new()),
+            compact_waiters: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
             loaded: Mutex::new(HashSet::from(["thread".to_owned()])),
             token_usage: Mutex::new(HashMap::new()),
