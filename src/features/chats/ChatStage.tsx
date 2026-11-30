@@ -105,9 +105,6 @@ export default function ChatStage(p: Props) {
   const [reply, setReply] = useState<Reply | null>(() => drafts.get(scopeKey)?.reply ?? null);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [followUpMode, setFollowUpMode] = useState<"queue" | "steer">(() =>
-    localStorage.getItem("ai-gent.follow-up-mode") === "steer" ? "steer" : "queue",
-  );
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [optimistic, setOptimistic] = useState<(Message & { scopeKey: string; baselineCount: number })[]>([]);
   const [acting, setActing] = useState(false);
@@ -412,7 +409,6 @@ export default function ChatStage(p: Props) {
   const queuedMessages = useMemo(() => (group ? [] : (snapshot.queued_messages ?? [])), [group, snapshot.queued_messages]);
   const pausedQueueCount = queuedMessages.filter(item => item.status === "paused").length;
   const canSteer = !group && provider === "codex" && snapshot.session?.status === "running";
-  const activeFollowUpMode: "queue" | "steer" = canSteer ? followUpMode : "queue";
   useEffect(() => {
     setEditingQueueId(null);
   }, [scopeKey]);
@@ -421,14 +417,6 @@ export default function ChatStage(p: Props) {
       setEditingQueueId(null);
     }
   }, [editingQueueId, queuedMessages]);
-  function updateFollowUpMode(next: "queue" | "steer") {
-    setFollowUpMode(next);
-    try {
-      localStorage.setItem("ai-gent.follow-up-mode", next);
-    } catch {
-      // ignore storage errors
-    }
-  }
   function startEditQueued(item: QueuedMessage) {
     setEditingQueueId(item.id);
     setText(item.text);
@@ -695,7 +683,7 @@ export default function ChatStage(p: Props) {
     const draftReply = reply;
     const baseText = draftText.trim() || (draftFiles.every(file => file.isImage) ? "请查看以下图片：" : "请查看以下附件：");
     const singleFollowUpMode: "queue" | "steer" | null = !group && busy
-      ? (overrideMode === "steer" && !canSteer ? "queue" : (overrideMode ?? activeFollowUpMode))
+      ? (overrideMode === "steer" && canSteer ? "steer" : "queue")
       : null;
     const showOptimistic = singleFollowUpMode !== "queue";
     let optimisticContent = baseText;
@@ -1005,7 +993,7 @@ export default function ChatStage(p: Props) {
                 {text.endsWith("\n") ? "\u200b" : null}
               </div>
             )}
-            <textarea id="chat-input" ref={input} value={text} onChange={editText} onPaste={handlePaste} onScroll={event => { if (highlight.current) { highlight.current.scrollTop = event.currentTarget.scrollTop; highlight.current.scrollLeft = event.currentTarget.scrollLeft; } }} onSelect={event => updateCommands(event.currentTarget.value, event.currentTarget.selectionStart, { fromSelect: true })} placeholder={p.session?.archived ? "恢复会话后可继续讨论" : editingQueueId ? "修改排队消息内容，Enter 保存，Esc 取消…" : group ? "在这个会话里继续讨论，输入 / 调用技能，或 @ 指定成员…" : busy ? (canSteer ? (activeFollowUpMode === "steer" ? "输入内容直接纠偏当前轮（Enter 纠偏 · ⌘Enter 加入排队）…" : "继续输入下一条，将自动排队等待（Enter 排队 · ⌘Enter 立即纠偏）…") : "执行中也可继续输入，发送后自动排队等待…") : "把想法写下来，输入 / 调用技能，支持粘贴或拖拽图片与文件…"} aria-expanded={skillsOpen} aria-controls={skillsOpen ? "skill-suggestions" : undefined} aria-activedescendant={skillsOpen && skillItems.length ? `skill-option-${Math.min(skillIndex, skillItems.length - 1)}` : undefined} disabled={composingBlocked} maxLength={25000} rows={3} onKeyDown={event => {
+            <textarea id="chat-input" ref={input} value={text} onChange={editText} onPaste={handlePaste} onScroll={event => { if (highlight.current) { highlight.current.scrollTop = event.currentTarget.scrollTop; highlight.current.scrollLeft = event.currentTarget.scrollLeft; } }} onSelect={event => updateCommands(event.currentTarget.value, event.currentTarget.selectionStart, { fromSelect: true })} placeholder={p.session?.archived ? "恢复会话后可继续讨论" : editingQueueId ? "修改排队消息内容，Enter 保存，Esc 取消…" : group ? "在这个会话里继续讨论，输入 / 调用技能，或 @ 指定成员…" : busy ? (canSteer ? "执行中继续输入，Enter 加入排队，或在上方点击 ↵ 纠偏（⌘Enter 直接纠偏）…" : "执行中也可继续输入，发送后自动排队等待…") : "把想法写下来，输入 / 调用技能，支持粘贴或拖拽图片与文件…"} aria-expanded={skillsOpen} aria-controls={skillsOpen ? "skill-suggestions" : undefined} aria-activedescendant={skillsOpen && skillItems.length ? `skill-option-${Math.min(skillIndex, skillItems.length - 1)}` : undefined} disabled={composingBlocked} maxLength={25000} rows={3} onKeyDown={event => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === "Backspace" && !skillsOpen && !event.metaKey && !event.ctrlKey && !event.altKey) {
               const field = event.currentTarget;
@@ -1067,10 +1055,7 @@ export default function ChatStage(p: Props) {
             }
             if (!group && busy && !editingQueueId && (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key === "Enter") {
               event.preventDefault();
-              const opposite: "queue" | "steer" = canSteer
-                ? (activeFollowUpMode === "steer" ? "queue" : "steer")
-                : "queue";
-              void send(opposite);
+              void send(canSteer ? "steer" : "queue");
               return;
             }
             if (event.key === "Enter" && !event.shiftKey) {
@@ -1079,8 +1064,8 @@ export default function ChatStage(p: Props) {
             }
           }} />
           </div>
-          <div className="composer-toolbar"><div className="composer-tools"><input className="sr-only" type="file" ref={fileInput} multiple onChange={attach} tabIndex={-1} aria-label="添加图片或文件" /><button className="icon-button" type="button" title="添加图片或文件（单文件不超过 10 MB，支持粘贴和拖拽）" aria-label="添加图片或文件" disabled={composingBlocked || !!editingQueueId} onClick={() => fileInput.current?.click()}><Icon name="attach" size={20} /></button><div className="mention-control" ref={mentionControlRef}><button className={`icon-button ${mentionsOpen ? "selected" : ""}`} type="button" aria-label="指定 Agent" disabled={composingBlocked || !!editingQueueId} onClick={() => { dismissedMentionRef.current = null; setMentionQuery(""); setMentionIndex(0); setMentions(!mentions); }}><Icon name="at" size={19} /></button></div>{desktop && <WikiPickerPopover conversationId={wikiConversationId} isGroup={!!group} isProject={!!scope.projectId} disabled={composingBlocked || !!editingQueueId} sources={wikiSources} explicitBinding={explicitWikiBinding} defaultPrivateSourceId={defaultPrivateWikiSourceId} effectiveSourceIds={boundWikiSourceIds} selectedRefs={wikiRefs} onOpen={() => setWikiRefreshTick(t => t + 1)} onSaveBinding={saveWikiBinding} onToggleRef={toggleWikiRef} onClearRefs={() => setWikiRefs([])} />}<span className="toolbar-divider" /><span className="composer-execution-controls">{scope.projectId && !group && <ProjectAgentPicker agent={agent} disabled={busy || taskControllable || !!p.session?.archived} onAgent={onAgent} onSettings={onSettings} />}<ModelConfigPopover agent={agent} members={members} isGroup={!!group} probe={probe} connecting={connecting} model={model} reasoningEffort={p.reasoningEffort} serviceTier={p.codexServiceTier} disabled={busy || taskControllable} onAgent={p.onAgent} onModel={onModel} onReasoningEffort={p.onReasoningEffort} onServiceTier={p.onServiceTier} onConnect={onConnect} canSaveAsDefault={p.canSaveAsDefault} defaultScopeLabel={p.defaultScopeLabel} onSaveAsDefault={p.onSaveAsDefault} /></span><ContextMeter agent={agent} members={members} isGroup={!!group} model={model} contextUsage={snapshot.context_usage} compactingAgent={snapshot.compacting_agent} compacting={compactingContext} onCompact={() => void handleCompactContext()} /></div><div className="composer-submit">{!probe && <button type="button" className="connect-link" onClick={onConnect} disabled={connecting}>{connecting ? "连接中…" : `连接 ${agentName(agent)}`}</button>}{!group && busy && canSteer && !editingQueueId && <div className="follow-up-toggle" role="group" aria-label="执行中发送方式"><button type="button" className={activeFollowUpMode === "queue" ? "active" : ""} onClick={() => updateFollowUpMode("queue")} title="默认加入队列，等当前轮结束后自动发送">排队</button><button type="button" className={activeFollowUpMode === "steer" ? "active is-steer" : ""} onClick={() => updateFollowUpMode("steer")} title="默认直接纠偏当前运行中的 Codex 任务 (Steer)">纠偏</button></div>}{(busy || taskControllable) && <button className="send-button stop-button" type="button" aria-label="停止任务" title="停止当前任务" disabled={acting || sending || (taskControllable ? task?.status === "cancelling" : ["starting", "cancel_requested", "stopping"].includes(snapshot.session?.status ?? "starting"))} onClick={() => taskControllable && task ? action("group_task_control", { taskId: task.id, action: "cancel" }) : action("agent_cancel", { agent: executingAgent })}><Icon name="stop" size={18} /></button>}<button className={`send-button ${!group && editingQueueId ? "queue-button" : !group && busy ? (activeFollowUpMode === "steer" ? "steer-button" : "queue-button") : ""}`} type="submit" aria-label={!group && editingQueueId ? "保存排队消息" : !group && busy ? (activeFollowUpMode === "steer" ? "纠偏当前轮" : "加入排队") : "发送消息"} title={!desktop ? "请在桌面版中发送" : !group && editingQueueId ? "保存排队消息 (Enter)" : group && busy ? "发送插话，各成员在自己的当前轮结束后处理" : !group && busy ? (canSteer ? (activeFollowUpMode === "steer" ? "纠偏当前轮 (Enter 纠偏 · ⌘Enter 加入排队)" : "加入排队等待 (Enter 排队 · ⌘Enter 立即纠偏)") : "加入排队等待，当前轮完成后自动发送") : "发送消息"} disabled={composingBlocked || !ready || (!text.trim() && !files.length) || !desktop}><Icon name={!group && editingQueueId ? "check" : !group && busy ? (activeFollowUpMode === "steer" ? "steer" : "queue") : "send"} size={19} /></button></div></div>
-        </form><div className="composer-footer"><span>{p.session ? "本会话独立上下文" : group ? `发送给 ${recipients.map(id => agentName(id)).join("、")}${recipients.length > 1 ? " · 协调分工" : " · 单独处理"}` : "私聊记录独立保存"}</span><span>{!group && busy ? (<>Enter {activeFollowUpMode === "steer" ? "纠偏" : "排队"}{canSteer && <><span className="keyboard-separator">·</span>⌘Enter {activeFollowUpMode === "steer" ? "排队" : "纠偏"}</>} {queuedMessages.length > 0 && <><span className="keyboard-separator">·</span>⌥↑ 编辑排队</>}</>) : (<>Enter 发送<span className="keyboard-separator">·</span>Shift + Enter 换行</>)}</span></div>
+          <div className="composer-toolbar"><div className="composer-tools"><input className="sr-only" type="file" ref={fileInput} multiple onChange={attach} tabIndex={-1} aria-label="添加图片或文件" /><button className="icon-button" type="button" title="添加图片或文件（单文件不超过 10 MB，支持粘贴和拖拽）" aria-label="添加图片或文件" disabled={composingBlocked || !!editingQueueId} onClick={() => fileInput.current?.click()}><Icon name="attach" size={20} /></button><div className="mention-control" ref={mentionControlRef}><button className={`icon-button ${mentionsOpen ? "selected" : ""}`} type="button" aria-label="指定 Agent" disabled={composingBlocked || !!editingQueueId} onClick={() => { dismissedMentionRef.current = null; setMentionQuery(""); setMentionIndex(0); setMentions(!mentions); }}><Icon name="at" size={19} /></button></div>{desktop && <WikiPickerPopover conversationId={wikiConversationId} isGroup={!!group} isProject={!!scope.projectId} disabled={composingBlocked || !!editingQueueId} sources={wikiSources} explicitBinding={explicitWikiBinding} defaultPrivateSourceId={defaultPrivateWikiSourceId} effectiveSourceIds={boundWikiSourceIds} selectedRefs={wikiRefs} onOpen={() => setWikiRefreshTick(t => t + 1)} onSaveBinding={saveWikiBinding} onToggleRef={toggleWikiRef} onClearRefs={() => setWikiRefs([])} />}<span className="toolbar-divider" /><span className="composer-execution-controls">{scope.projectId && !group && <ProjectAgentPicker agent={agent} disabled={busy || taskControllable || !!p.session?.archived} onAgent={onAgent} onSettings={onSettings} />}<ModelConfigPopover agent={agent} members={members} isGroup={!!group} probe={probe} connecting={connecting} model={model} reasoningEffort={p.reasoningEffort} serviceTier={p.codexServiceTier} disabled={!!p.session?.archived} busy={busy || taskControllable} onAgent={p.onAgent} onModel={onModel} onReasoningEffort={p.onReasoningEffort} onServiceTier={p.onServiceTier} onConnect={onConnect} canSaveAsDefault={p.canSaveAsDefault} defaultScopeLabel={p.defaultScopeLabel} onSaveAsDefault={p.onSaveAsDefault} /></span><ContextMeter agent={agent} members={members} isGroup={!!group} model={model} contextUsage={snapshot.context_usage} compactingAgent={snapshot.compacting_agent} compacting={compactingContext} onCompact={() => void handleCompactContext()} /></div><div className="composer-submit">{!probe && <button type="button" className="connect-link" onClick={onConnect} disabled={connecting}>{connecting ? "连接中…" : `连接 ${agentName(agent)}`}</button>}{(busy || taskControllable) && <button className="send-button stop-button" type="button" aria-label="停止任务" title="停止当前任务" disabled={acting || sending || (taskControllable ? task?.status === "cancelling" : ["starting", "cancel_requested", "stopping"].includes(snapshot.session?.status ?? "starting"))} onClick={() => taskControllable && task ? action("group_task_control", { taskId: task.id, action: "cancel" }) : action("agent_cancel", { agent: executingAgent })}><Icon name="stop" size={18} /></button>}<button className={`send-button ${!group && (editingQueueId || busy) ? "queue-button" : ""}`} type="submit" aria-label={!group && editingQueueId ? "保存排队消息" : !group && busy ? "加入排队" : "发送消息"} title={!desktop ? "请在桌面版中发送" : !group && editingQueueId ? "保存排队消息 (Enter)" : group && busy ? "发送插话，各成员在自己的当前轮结束后处理" : !group && busy ? (canSteer ? "加入排队等待 (Enter 排队 · ⌘Enter 直接纠偏)" : "加入排队等待，当前轮完成后自动发送") : "发送消息"} disabled={composingBlocked || !ready || (!text.trim() && !files.length) || !desktop}><Icon name={!group && editingQueueId ? "check" : !group && busy ? "queue" : "send"} size={19} /></button></div></div>
+        </form><div className="composer-footer"><span>{p.session ? "本会话独立上下文" : group ? `发送给 ${recipients.map(id => agentName(id)).join("、")}${recipients.length > 1 ? " · 协调分工" : " · 单独处理"}` : "私聊记录独立保存"}</span><span>{!group && busy ? (<>Enter 排队{canSteer && <><span className="keyboard-separator">·</span>⌘Enter 直接纠偏</>} {queuedMessages.length > 0 && <><span className="keyboard-separator">·</span>⌥↑ 编辑排队</>}</>) : (<>Enter 发送<span className="keyboard-separator">·</span>Shift + Enter 换行</>)}</span></div>
       </div>
     </div>{archiveTarget && <WikiArchiveDialog initialTitle={archiveTarget.title} initialContent={archiveTarget.content} defaultSourceId={boundWikiSourceIds[0] ?? null} sourceConversation={title} onArchived={res => { setArchiveTarget(null); notify(`已沉淀到知识库：${res.rel_path}${res.rescan_triggered ? "（已通知 LLM Wiki 重扫）" : ""}`); }} onClose={() => setArchiveTarget(null)} />}{panel === "diff" ? (
       <TurnDiffDrawer

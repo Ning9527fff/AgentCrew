@@ -15,6 +15,7 @@ interface Props {
   reasoningEffort?: string;
   serviceTier?: string;
   disabled: boolean;
+  busy?: boolean;
   onAgent: (agent: string) => void;
   onModel: (model: string) => void;
   onReasoningEffort?: (value: string) => void;
@@ -35,6 +36,7 @@ export default function ModelConfigPopover({
   reasoningEffort,
   serviceTier,
   disabled,
+  busy = false,
   onAgent,
   onModel,
   onReasoningEffort,
@@ -363,7 +365,10 @@ export default function ModelConfigPopover({
         )}
 
         {disabled && probe && (
-          <div className="mcp-locked-note">当前任务正在执行，完成后可修改模型与参数。</div>
+          <div className="mcp-locked-note">当前会话不可修改模型与参数。</div>
+        )}
+        {!disabled && busy && probe && (
+          <div className="mcp-locked-note">当前任务正在执行，新配置将在下一轮生效。</div>
         )}
       </div>
     </>

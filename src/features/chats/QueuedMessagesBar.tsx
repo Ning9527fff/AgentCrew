@@ -74,13 +74,14 @@ export default function QueuedMessagesBar({
               <div className="queue-item-actions">
                 <button
                   type="button"
-                  className="queue-action-btn"
+                  className={`queue-steer-btn ${steerNow ? "is-steer" : ""}`}
                   disabled={acting}
                   onClick={() => onSendNow(item.id, steerNow)}
-                  aria-label={steerNow ? "立即纠偏当前轮" : busy ? "停止当前轮并立即发送" : "立即发送"}
-                  title={steerNow ? "立即纠偏当前轮 (Steer)" : busy ? "停止当前轮并立即发送" : "立即发送"}
+                  aria-label={steerNow ? "点击立即纠偏当前轮" : busy ? "停止当前轮并立即发送" : "立即发送"}
+                  title={steerNow ? "点击立即纠偏当前轮 (Steer)" : busy ? "停止当前轮并立即发送" : "立即发送"}
                 >
-                  <Icon name={steerNow ? "steer" : "send"} size={13} />
+                  <Icon name="enter" size={12} />
+                  <span>{steerNow ? "纠偏" : "立即发"}</span>
                 </button>
                 <button
                   type="button"

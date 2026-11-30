@@ -446,13 +446,6 @@ button { -webkit-tap-highlight-color: transparent; }
 .stop-button:hover { background: #73482d; }
 .send-button.queue-button { background: #4f46e5; }
 .send-button.queue-button:hover { background: #4338ca; }
-.send-button.steer-button { background: #d97706; }
-.send-button.steer-button:hover { background: #b45309; }
-.follow-up-toggle { display: inline-flex; align-items: center; padding: 2px; border-radius: 9px; background: #f1f5f9; border: 1px solid #e2e8f0; gap: 2px; }
-.follow-up-toggle button { border: 0; background: transparent; color: #64748b; font-size: 11.5px; font-weight: 500; padding: 3px 8px; border-radius: 7px; cursor: pointer; line-height: 1.3; }
-.follow-up-toggle button:hover { color: #0f172a; }
-.follow-up-toggle button.active { background: #ffffff; color: #4338ca; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
-.follow-up-toggle button.active.is-steer { color: #b45309; }
 .queue-stack { margin-bottom: 8px; padding: 8px 10px; border: 1px dashed #cbd5e1; border-radius: 11px; background: #f8fafc; }
 .queue-stack.is-paused { border-color: #f59e0b; background: #fffbeb; }
 .queue-stack-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; color: #475569; }
@@ -469,7 +462,12 @@ button { -webkit-tap-highlight-color: transparent; }
 .queue-item-index { font-size: 11px; font-weight: 600; color: #64748b; font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .queue-item-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .queue-item-badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: #fef3c7; color: #b45309; flex-shrink: 0; }
-.queue-item-actions { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.queue-item-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.queue-steer-btn { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; color: #475569; font-size: 11px; font-weight: 500; line-height: 1; cursor: pointer; box-shadow: 0 1px 0 rgba(15, 23, 42, 0.06); }
+.queue-steer-btn:hover:not(:disabled) { border-color: #a5b4fc; background: #eef2ff; color: #4338ca; }
+.queue-steer-btn.is-steer { border-color: #fcd34d; background: #fffbeb; color: #b45309; }
+.queue-steer-btn.is-steer:hover:not(:disabled) { border-color: #f59e0b; background: #fef3c7; color: #92400e; }
+.queue-steer-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .queue-action-btn { display: grid; place-items: center; width: 22px; height: 22px; border: 0; border-radius: 6px; background: transparent; color: #64748b; cursor: pointer; }
 .queue-action-btn:hover:not(:disabled) { background: #eef2ff; color: #4338ca; }
 .queue-action-btn.danger:hover:not(:disabled) { background: #fee2e2; color: #b91c1c; }
