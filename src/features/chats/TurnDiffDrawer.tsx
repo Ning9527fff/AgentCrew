@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { File as CodeFile } from "@pierre/diffs/react";
 import Markdown from "react-markdown";
+import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
 import remarkGfm from "remark-gfm";
 import Icon from "../../components/Icon";
 import DiffViewer from "../git/DiffViewer";
@@ -358,7 +360,7 @@ function FileCodePreview({
           </div>
         )}
         <div className="message-body file-markdown-body">
-          <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }]]} components={markdownComponents}>
+          <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkCjkFriendly, [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }]]} components={markdownComponents}>
             {file.contents}
           </Markdown>
         </div>

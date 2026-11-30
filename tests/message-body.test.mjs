@@ -152,6 +152,21 @@ test("does not treat single tildes as strikethrough in Markdown mode", () => {
   assert.ok(html.includes("<del>真实删除线</del>"), html);
 });
 
+test("renders CJK emphasis and strikethrough adjacent to full-width punctuation", () => {
+  const html = render([
+    "**对，这次没有修改 PG 建表或迁移脚本，也没有执行 SQL。**改的是读写数据库的代码，复用现有 `api_send_requests` 等表。",
+    "",
+    "所以，**没改数据库结构，仍然需要验证数据库读写逻辑。**目前也可以先只做编译检查。",
+    "",
+    "这是*斜体内容。*紧跟文字，以及~~旧方案（已废弃）。~~新方案。",
+  ].join("\n"));
+  assert.ok(html.includes("<strong>对，这次没有修改 PG 建表或迁移脚本，也没有执行 SQL。</strong>改的是读写数据库的代码"), html);
+  assert.ok(html.includes("所以，<strong>没改数据库结构，仍然需要验证数据库读写逻辑。</strong>目前也可以先只做编译检查。"), html);
+  assert.ok(html.includes("这是<em>斜体内容。</em>紧跟文字"), html);
+  assert.ok(html.includes("<del>旧方案（已废弃）。</del>新方案。"), html);
+  assert.doesNotMatch(html, /\*\*|~~/);
+});
+
 test("renders user messages as plain text while preserving reply quotes, attachments, mentions, skills and fenced code", () => {
   const renderUser = (text, props = {}) =>
     renderToStaticMarkup(createElement(MessageBody, { text, plainUser: true, ...props }));

@@ -1,4 +1,6 @@
 import Markdown, { defaultUrlTransform } from "react-markdown";
+import remarkCjkFriendly from "remark-cjk-friendly";
+import remarkCjkFriendlyGfmStrikethrough from "remark-cjk-friendly-gfm-strikethrough";
 import remarkGfm from "remark-gfm";
 import { Fragment, Children, isValidElement, memo, useCallback, useEffect, useMemo, useState, type ClipboardEvent, type ComponentProps, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -427,7 +429,7 @@ export default memo(function MessageBody({
       </div>
     );
   }
-  return <div className="message-body" onCopy={handleCopy}><Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], [remarkSkills, { source: text }], [remarkMentions, { agents: mentionAgents, source: text }]]} urlTransform={(url, key) => {
+  return <div className="message-body" onCopy={handleCopy}><Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkCjkFriendly, [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }], [remarkSkills, { source: text }], [remarkMentions, { agents: mentionAgents, source: text }]]} urlTransform={(url, key) => {
     if (key === "src" && (
       localImage.test(url)
       || localAttachment.test(url)
