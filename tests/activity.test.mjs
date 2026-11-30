@@ -103,3 +103,80 @@ test("keeps earlier progress and a partial streamed reply on cancellation withou
   assert.equal(block.text, "开始核对\n\n目前已完成前两项，第三项");
   assert.deepEqual(block.activity.map(m => m.id), ["t"]);
 });
+
+test("splits active reply block around a mid-turn steer message so post-steer output renders after it", () => {
+  const liveMessages = [
+    message("u1", "user", "帮我选跨境平台", 0),
+    message("s1", "task_start", "running", 1),
+    message("t1", "tool", "联网搜索：跨境平台\n状态：completed", 10),
+    message("a1", "assistant", "你们准备投入多少试错资金？", 30),
+    message("steer-1", "user", "3万之内吧。", 60),
+    message("a2", "assistant", "3万元以内，我会优先选国内少量备货。", 75),
+  ];
+  const liveBlocks = replyBlocks({ ...snapshot(liveMessages), session: { status: "running" } }, "codex");
+  assert.deepEqual(liveBlocks.map(b => [b.role, b.text, b.active]), [
+    ["user", "帮我选跨境平台", false],
+    ["assistant", "你们准备投入多少试错资金？", false],
+    ["user", "3万之内吧。", false],
+    ["assistant", "3万元以内，我会优先选国内少量备货。", true],
+  ]);
+  assert.deepEqual(liveBlocks[1].activity.map(m => m.id), ["t1"]);
+
+  const doneMessages = [
+    ...liveMessages,
+    message("t2", "tool", "联网搜索：Shopee 速卖通\n状态：completed", 80),
+    message("a3", "assistant", "最终建议优先试水 Shopee。", 95),
+    message("e1", "task_end", "completed", 100),
+  ];
+  const doneBlocks = replyBlocks(snapshot(doneMessages), "codex");
+  assert.deepEqual(doneBlocks.map(b => [b.role, b.text, b.active]), [
+    ["user", "帮我选跨境平台", false],
+    ["assistant", "你们准备投入多少试错资金？", false],
+    ["user", "3万之内吧。", false],
+    ["assistant", "最终建议优先试水 Shopee。", false],
+  ]);
+  assert.equal(doneBlocks[3].outcome, "completed");
+  assert.deepEqual(doneBlocks[3].activity.map(m => m.id), ["a2", "t2"]);
+});
+
+test("places live continuation indicator after steer and omits empty steer ghost blocks", () => {
+  const waitingMessages = [
+    message("s1", "task_start", "running", 0),
+    message("a1", "assistant", "先确认预算范围", 5),
+    message("steer-1", "user", "3万以内", 10),
+  ];
+  const waitingBlocks = replyBlocks({ ...snapshot(waitingMessages), session: { status: "running" } }, "codex");
+  assert.deepEqual(waitingBlocks.map(b => [b.role, b.text, b.active]), [
+    ["assistant", "先确认预算范围", false],
+    ["user", "3万以内", false],
+    ["assistant", "", true],
+  ]);
+
+  const emptyBeforeSteer = [
+    message("s1", "task_start", "running", 0),
+    message("steer-1", "user", "换个方向", 2),
+    message("a1", "assistant", "好的，改看新方向", 5),
+    message("e1", "task_end", "completed", 6),
+  ];
+  assert.deepEqual(
+    replyBlocks(snapshot(emptyBeforeSteer), "codex").map(b => [b.role, b.text]),
+    [
+      ["user", "换个方向"],
+      ["assistant", "好的，改看新方向"],
+    ],
+  );
+
+  const emptyAfterSteer = [
+    message("s1", "task_start", "running", 0),
+    message("a1", "assistant", "先确认预算范围", 5),
+    message("steer-1", "user", "3万以内", 10),
+    message("e1", "task_end", "completed", 11),
+  ];
+  assert.deepEqual(
+    replyBlocks(snapshot(emptyAfterSteer), "codex").map(b => [b.role, b.text]),
+    [
+      ["assistant", "先确认预算范围"],
+      ["user", "3万以内"],
+    ],
+  );
+});

@@ -30,6 +30,8 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
   const latest = new Map<string, ReplyBlock>();
   const turns = new Map<string, ReplyBlock>();
   const pendingAssignment = new Map<string, Message>();
+  const steeredBlocks = new Set<ReplyBlock>();
+  const steeredContinuations = new Set<ReplyBlock>();
 
   for (const message of snapshot.messages) {
     const agent = message.agent ?? fallbackAgent;
@@ -80,7 +82,40 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       startedAt = message.created_at;
       current = undefined;
       if (message.role === "user" && message.text.trim()) {
+        const isSteer = message.id.startsWith("steer-");
+        const steeredAgent = isSteer
+          ? (turns.has(agent) ? agent : turns.has(fallbackAgent) ? fallbackAgent : null)
+          : null;
+        const previousTurn = steeredAgent ? turns.get(steeredAgent) : undefined;
+        if (previousTurn) {
+          if (previousTurn.activity.length === 0) {
+            const index = blocks.lastIndexOf(previousTurn);
+            if (index >= 0) blocks.splice(index, 1);
+          } else {
+            if (!previousTurn.endedAt) {
+              previousTurn.endedAt = message.created_at;
+            }
+            steeredBlocks.add(previousTurn);
+          }
+        }
         blocks.push({ ...message, activity: [], startedAt: null, endedAt: null, active: false });
+        if (steeredAgent) {
+          const continuation: ReplyBlock = {
+            id: `${message.id}:reply`,
+            role: "assistant",
+            agent: steeredAgent,
+            text: "",
+            created_at: message.created_at,
+            activity: [],
+            startedAt: message.created_at,
+            endedAt: null,
+            active: false,
+          };
+          blocks.push(continuation);
+          turns.set(steeredAgent, continuation);
+          latest.set(steeredAgent, continuation);
+          steeredContinuations.add(continuation);
+        }
       } else if (message.role === "assignment" && message.text.trim()) {
         pendingAssignment.set(agent, message);
       }
@@ -138,7 +173,8 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       // A stopped or failed turn may end on a tool without a final answer.
       // Keep all received assistant text visible instead of folding it away.
       const terminated = ["cancelled", "failed", "interrupted"].includes(block.outcome ?? "");
-      const final = hasWorkLog && !terminated
+      const keepAllAssistants = terminated || (steeredBlocks.has(block) && !lastReply);
+      const final = hasWorkLog && !keepAllAssistants
         ? assistants.filter(m => m === lastReply || /!\[[^\]]*\]\(/.test(m.text))
         : assistants;
       block.text = final.map(m => m.text.trimEnd()).join("\n\n");
@@ -209,5 +245,14 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       }
     }
   }
-  return blocks;
+  return blocks.filter(
+    block =>
+      !(
+        steeredContinuations.has(block) &&
+        !block.active &&
+        !block.text &&
+        block.activity.length === 0 &&
+        !block.turnDiff
+      ),
+  );
 }
