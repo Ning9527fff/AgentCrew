@@ -491,6 +491,9 @@ button { -webkit-tap-highlight-color: transparent; }
 .attachment-chip > span { overflow-wrap: anywhere; }
 .attachment-chip small { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
 .attachment-chip button { background: transparent; border: 0; padding: 2px; color: #64748b; }
+.attachment-chip .attachment-preview-trigger { display: flex; align-items: center; gap: 8px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: zoom-in; min-width: 0; }
+.attachment-chip .attachment-preview-trigger > span { overflow-wrap: anywhere; }
+.attachment-chip .attachment-preview-trigger:focus-visible { outline: 2px solid #4f46e5; outline-offset: 2px; border-radius: 6px; }
 .composer.dragging { border-color: #4f46e5; background: #eef2ff55; }
 .mention-control { position: relative; }
 .mention-menu { position: absolute; width: 245px; bottom: calc(100% + 8px); left: 12px; padding: 8px; border: 1px solid #cbd5e1; background: #ffffff; box-shadow: 0 12px 30px #0f172a1a; border-radius: 11px; z-index: 12; animation: menuIn 160ms ease-out; }

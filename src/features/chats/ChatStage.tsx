@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import Icon from "../../components/Icon";
 import Avatar from "../../components/Avatar";
+import Dialog from "../../components/Dialog";
 import MessageBody from "./MessageBody";
 import TaskResults from "./TaskResults";
 import TaskActivity from "./TaskActivity";
@@ -97,6 +99,7 @@ export default function ChatStage(p: Props) {
   const { scope, scopeKey, title, group, project, agent = "codex", snapshot, probe, model, connecting, onAgent, onModel, onConnect, onInvite, onSettings, onRefresh, notify } = p;
   const [text, setText] = useState(() => drafts.get(scopeKey)?.text ?? localStorage.getItem(`ai-gent.draft.${scopeKey}`) ?? "");
   const [files, setFiles] = useState<Attachment[]>(() => drafts.get(scopeKey)?.files ?? []);
+  const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [reply, setReply] = useState<Reply | null>(() => drafts.get(scopeKey)?.reply ?? null);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -859,7 +862,42 @@ export default function ChatStage(p: Props) {
             </div>
           )}
           {reply && <div className="reply-preview"><Icon name="reply" size={16} /><div><strong>回复 {reply.author}</strong><p>{formatReplyPreview(reply.text)}</p></div><button type="button" className="icon-button" aria-label="取消回复" onClick={() => setReply(null)}><Icon name="close" size={15} /></button></div>}
-          {!!files.length && <div className="attachment-list">{files.map((file, index) => <div className="attachment-chip" key={`${file.name}-${index}`}>{file.isImage && file.previewUrl ? <img className="attachment-thumb" src={file.previewUrl} alt={file.name} /> : <Icon name="file" size={18} />}<span>{file.name}<small>{formatAttachmentSize(file.size)} · {file.isImage ? "图片" : "文件"}</small></span><button type="button" aria-label={`移除附件 ${file.name}`} onClick={() => setFiles(current => current.filter((_, i) => i !== index))}><Icon name="close" size={13} /></button></div>)}</div>}
+          {!!files.length && (
+            <div className="attachment-list">
+              {files.map((file, index) => (
+                <div className="attachment-chip" key={`${file.name}-${index}`}>
+                  {file.isImage && file.previewUrl ? (
+                    <button
+                      type="button"
+                      className="attachment-preview-trigger"
+                      aria-label={`放大图片：${file.name}`}
+                      aria-haspopup="dialog"
+                      onClick={() => setPreviewImage({ src: file.previewUrl!, alt: file.name })}
+                    >
+                      <img className="attachment-thumb" src={file.previewUrl} alt={file.name} />
+                      <span>{file.name}<small>{formatAttachmentSize(file.size)} · 图片</small></span>
+                    </button>
+                  ) : (
+                    <>
+                      <Icon name="file" size={18} />
+                      <span>{file.name}<small>{formatAttachmentSize(file.size)} · 文件</small></span>
+                    </>
+                  )}
+                  <button type="button" aria-label={`移除附件 ${file.name}`} onClick={() => setFiles(current => current.filter((_, i) => i !== index))}>
+                    <Icon name="close" size={13} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {previewImage && createPortal(
+            <Dialog title="图片预览" onClose={() => setPreviewImage(null)}>
+              <div className="image-preview">
+                <img src={previewImage.src} alt={previewImage.alt} decoding="async" />
+              </div>
+            </Dialog>,
+            document.body,
+          )}
           {skillsOpen && <div className="skill-suggestions" id="skill-suggestions" role="listbox" aria-label="技能列表">
             <div className="menu-caption">{agentName(agent)} · 技能 {skillsLoading ? "" : `(${skills.length})`}</div>
             {skillsLoading ? <p role="status">正在读取本地和运行时技能…</p> : skillsError ? <p role="alert">{skillsError}</p> : !skillItems.length ? <p role="status">{desktop ? "没有匹配的技能。请检查搜索词或当前 Agent 的技能配置。" : "请在桌面版中读取本地技能。"}</p> : skillItems.map((skill, index) => <button type="button" role="option" id={`skill-option-${index}`} aria-selected={index === Math.min(skillIndex, skillItems.length - 1)} key={skill.name} disabled={composingBlocked} onMouseDown={event => event.preventDefault()} onClick={() => chooseSkill(skill)}><strong>/{skill.name}<small className="skill-source">{skill.source}</small></strong><span>{skill.description || "本地技能"}</span></button>)}
