@@ -135,7 +135,10 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       block.text = liveFinal.map(m => m.text.trimEnd()).join("\n\n");
       block.activity = block.activity.filter(m => !liveFinal.includes(m));
     } else {
-      const final = hasWorkLog
+      // A stopped or failed turn may end on a tool without a final answer.
+      // Keep all received assistant text visible instead of folding it away.
+      const terminated = ["cancelled", "failed", "interrupted"].includes(block.outcome ?? "");
+      const final = hasWorkLog && !terminated
         ? assistants.filter(m => m === lastReply || /!\[[^\]]*\]\(/.test(m.text))
         : assistants;
       block.text = final.map(m => m.text.trimEnd()).join("\n\n");

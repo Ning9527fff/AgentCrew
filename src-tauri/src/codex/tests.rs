@@ -187,6 +187,28 @@
     }
 
     #[test]
+    fn empty_message_completion_preserves_streamed_text_after_cancel() {
+        for text in [Some(""), None, Some(" \n\t")] {
+            let (_dir, store, project, client) = fixture();
+            client.receive(json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}})).unwrap();
+            client.receive(json!({"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"message","delta":"已完成第一步"}})).unwrap();
+            let mut item = json!({"id":"message","type":"agentMessage"});
+            if let Some(text) = text {
+                item["text"] = json!(text);
+            }
+            client.receive(json!({"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":item}})).unwrap();
+            client.receive(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted"}}})).unwrap();
+
+            let snapshot = Runtime::default().snapshot(&store, &project).unwrap();
+            assert_eq!(snapshot["session"]["status"], "cancelled");
+            let messages = snapshot["messages"].as_array().unwrap();
+            let reply = messages.iter().find(|message| message["id"] == "message").unwrap();
+            assert_eq!(reply["role"], "assistant");
+            assert_eq!(reply["text"], "已完成第一步", "completion text: {text:?}");
+        }
+    }
+
+    #[test]
     fn streamed_messages_terminal_states_and_late_events() {
         let (_dir, store, project, client) = fixture();
         client.receive(json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}})).unwrap();
@@ -218,6 +240,10 @@
             session(&store, &project).unwrap().unwrap()["status"],
             "cancelled"
         );
+        let snapshot = Runtime::default().snapshot(&store, &project).unwrap();
+        let messages = snapshot["messages"].as_array().unwrap();
+        let reply = messages.iter().find(|message| message["id"] == "message").unwrap();
+        assert_eq!(reply["text"], "你好！");
     }
 
     #[test]

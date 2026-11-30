@@ -318,7 +318,12 @@ impl Client {
                 };
                 let text = match kind {
                     "agentMessage" if method == "item/completed" => {
-                        item["text"].as_str().unwrap_or("").to_owned()
+                        let text = item["text"].as_str().unwrap_or("");
+                        // An interrupted item may have no final text. Keep its saved deltas.
+                        if text.trim().is_empty() {
+                            return Ok(());
+                        }
+                        text.to_owned()
                     }
                     "reasoning" => {
                         let summary = extract_reasoning_text(item);

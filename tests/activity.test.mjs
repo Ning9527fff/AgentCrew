@@ -61,3 +61,45 @@ test("keeps generated images visible beside the final reply", () => {
   assert.match(block.text, /!\[图片\]/);
   assert.match(block.text, /完成/);
 });
+
+for (const outcome of ["cancelled", "failed", "interrupted"]) {
+  test(`keeps previously visible progress in the reply after a turn is ${outcome}`, () => {
+    const messages = [
+      message("s", "task_start", "running", 0),
+      message("p1", "assistant", "正在检查采购数据", 1),
+      message("t1", "tool", "命令：check\n状态：completed", 2),
+      message("p2", "assistant", "已检查采购数据，开始重新入库", 3),
+      message("t2", "tool", "命令：import\n状态：inProgress", 4),
+    ];
+    const live = replyBlocks({ ...snapshot(messages), session: { status: "running" } }, "codex")[0];
+    const liveHtml = renderToStaticMarkup(createElement(TaskActivity, { block: live }));
+    assert.match(liveHtml, /正在检查采购数据/);
+    assert.match(liveHtml, /已检查采购数据，开始重新入库/);
+
+    const stopped = { ...snapshot([...messages, message("e", "task_end", outcome, 63)]), session: { status: outcome } };
+    // Rebuilding from the saved snapshot must retain the text after a reload too.
+    for (const saved of [stopped, JSON.parse(JSON.stringify(stopped))]) {
+      const block = replyBlocks(saved, "codex")[0];
+      assert.equal(block.active, false);
+      assert.equal(block.outcome, outcome);
+      assert.equal(block.text, "正在检查采购数据\n\n已检查采购数据，开始重新入库");
+      assert.deepEqual(block.activity.map(m => m.id), ["t1", "t2"]);
+      const html = renderToStaticMarkup(createElement(TaskActivity, { block }));
+      assert.match(html, /用时 1分3秒/);
+      assert.match(html, /aria-expanded="false"/);
+      assert.doesNotMatch(html, /正在检查采购数据|已检查采购数据/);
+    }
+  });
+}
+
+test("keeps earlier progress and a partial streamed reply on cancellation without duplicating either", () => {
+  const block = replyBlocks(snapshot([
+    message("s", "task_start", "running", 0),
+    message("p", "assistant", "开始核对", 1),
+    message("t", "tool", "命令：check\n状态：completed", 2),
+    message("a", "assistant", "目前已完成前两项，第三项", 3),
+    message("e", "task_end", "cancelled", 4),
+  ]), "codex")[0];
+  assert.equal(block.text, "开始核对\n\n目前已完成前两项，第三项");
+  assert.deepEqual(block.activity.map(m => m.id), ["t"]);
+});
