@@ -1,6 +1,6 @@
 [package]
 name = "ai-gent"
-version = "0.1.19"
+version = "0.1.20"
 description = "Local AI collaboration workspace"
 license = "MIT"
 edition = "2021"
