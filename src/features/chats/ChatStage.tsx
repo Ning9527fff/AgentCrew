@@ -19,7 +19,7 @@ import { formatReplyPreview } from "./replyPreview";
 import GroupMemberStatus from "./GroupMemberStatus";
 import GroupMembers from "./GroupMembers";
 import QueuedMessagesBar from "./QueuedMessagesBar";
-import { deleteSkillTokenAtCursor, requestedSkills, skillCommandSpans, skillPrefix, type Skill } from "./skills";
+import { deleteSkillTokenAtCursor, insertSkill, requestedSkills, skillCommandSpans, skillPrefix, type Skill } from "./skills";
 import { createTextPasteAttachment, formatAttachmentSize, isLargeTextPaste, MAX_ATTACHMENTS, prepareAttachments, type Attachment, type SavedAttachment } from "./attachments";
 import { useCopyToClipboard } from "./clipboard";
 import { deriveSessionTitle } from "./sessionTitle";
@@ -624,13 +624,11 @@ export default function ChatStage(p: Props) {
   }
   function chooseSkill(skill: Skill) {
     const cursor = input.current?.selectionStart ?? text.length;
-    const prefix = text.slice(0, cursor);
-    const query = skillPrefix(prefix)?.[1];
-    if (query === undefined) return;
-    const next = prefix.slice(0, prefix.length - query.length) + skill.name + " ";
-    setText(next + text.slice(input.current?.selectionEnd ?? cursor));
+    const next = insertSkill(text, cursor, input.current?.selectionEnd ?? cursor, skill.name);
+    if (!next) return;
+    setText(next.text);
     setSkillQuery(null);
-    requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(next.length, next.length); });
+    requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(next.cursor, next.cursor); });
   }
   async function send(overrideMode?: "queue" | "steer") {
     if ((!text.trim() && !files.length) || composingBlocked || !ready) return;

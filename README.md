@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/dd72248f-e0bc-4754-b251-dff7e4a18444
 - **Tauri Event 实时推送与交互体验**：基于 Rust 后端主动推送的实时事件流同步流式输出与工具调用状态；支持消息引用回复、文本附件、图片上传与预览、Markdown/GFM 渲染、暗黑主题、侧边栏折叠与 `⌘B` / `Ctrl+B` 专注模式。
 
 ### 3. `/` 斜杠技能调用
-- 在私聊或群聊输入框输入 `/` 即可检索并调用本机技能（单条消息最多组合 8 个技能）。
+- 在私聊或群聊输入框输入 `/` 即可检索并调用本机技能，支持消息开头、正文空格、换行或常见标点之后输入（单条消息最多组合 8 个技能）。
 - 自动整合运行时原生技能（Codex `skills/list`、DeepSeek Harness SDK 技能目录）与本地技能目录（项目及用户目录下的 `.agents/skills`、`.codex/skills`、`.dsh/skills`，支持 `CODEX_HOME` / `DSH_HOME` 覆盖）。
 
 ### 4. Git 工作区闭环与任务复核
