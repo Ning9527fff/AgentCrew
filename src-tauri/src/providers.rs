@@ -119,6 +119,17 @@ pub trait ProviderAdapter: Sync {
         Err("此运行组件不提供交互审批。".into())
     }
 
+    fn answer_user_input(
+        &self,
+        _app: &tauri::AppHandle,
+        _store: &Store,
+        _runtime_conversation: &str,
+        _id: &str,
+        _answers: Value,
+    ) -> Result<Value, String> {
+        Err("此运行组件不提供交互式提问。".into())
+    }
+
     fn supports_steer(&self) -> bool {
         false
     }
@@ -229,6 +240,18 @@ impl ProviderAdapter for CodexAdapter {
     ) -> Result<Value, String> {
         app.state::<codex::Runtime>()
             .approve(store, runtime_conversation, id, allow)
+    }
+
+    fn answer_user_input(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+        id: &str,
+        answers: Value,
+    ) -> Result<Value, String> {
+        app.state::<codex::Runtime>()
+            .answer_user_input(store, runtime_conversation, id, answers)
     }
 
     fn supports_steer(&self) -> bool {

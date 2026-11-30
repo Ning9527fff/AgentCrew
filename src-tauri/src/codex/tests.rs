@@ -277,6 +277,60 @@
     }
 
     #[test]
+    fn request_user_input_queues_snapshot_and_resolves() {
+        let (_dir, store, project, client) = fixture();
+        client
+            .receive(json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}}))
+            .unwrap();
+        client
+            .receive(json!({
+                "id": 99,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": "thread",
+                    "turnId": "turn",
+                    "itemId": "call_1",
+                    "questions": [{
+                        "id": "work_style",
+                        "header": "工作方式",
+                        "question": "你们能接受哪种日常工作？",
+                        "options": [
+                            {"label": "白天营业为主", "description": "保留休息时间"},
+                            {"label": "能接受体力活", "description": "上门服务"}
+                        ]
+                    }]
+                }
+            }))
+            .unwrap();
+        assert_eq!(
+            session(&store, &project).unwrap().unwrap()["status"],
+            "waiting_approval"
+        );
+        let client = Arc::new(client);
+        let runtime = Runtime::default();
+        *runtime.client.lock().unwrap() = Some(client.clone());
+        let snap = runtime.snapshot(&store, &project).unwrap();
+        let approvals = snap["approvals"].as_array().unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["method"], "item/tool/requestUserInput");
+        assert_eq!(approvals[0]["questions"][0]["id"], "work_style");
+        let approval_id = approvals[0]["id"].as_str().unwrap().to_string();
+        runtime
+            .answer_user_input(
+                &store,
+                &project,
+                &approval_id,
+                json!({"work_style": {"answers": ["白天营业为主"]}}),
+            )
+            .unwrap();
+        assert!(client.approvals.lock().unwrap().is_empty());
+        assert_eq!(
+            session(&store, &project).unwrap().unwrap()["status"],
+            "running"
+        );
+    }
+
+    #[test]
     fn disconnect_writes_task_end_and_timeout_does_not_kill_shared_client() {
         let (_dir, store, project, client) = fixture();
         client

@@ -22,7 +22,13 @@ impl Client {
     pub(super) fn start(database: PathBuf) -> Result<Arc<Self>, String> {
         let (executable, version) = resolve_codex()?;
         let mut child = command(&executable)
-            .args(["app-server", "--listen", "stdio://"])
+            .args([
+                "app-server",
+                "--listen",
+                "stdio://",
+                "-c",
+                "features.default_mode_request_user_input=true",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -130,7 +136,7 @@ impl Client {
                 client.disconnected(&detail);
             }
         });
-        client.request("initialize", json!({"clientInfo":{"name":"ai_gent","title":"AgentCrew","version":env!("CARGO_PKG_VERSION")}}))?;
+        client.request("initialize", json!({"clientInfo":{"name":"ai_gent","title":"AgentCrew","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}))?;
         client.write(json!({"method":"initialized"}))?;
         Ok(client)
     }
@@ -203,7 +209,9 @@ impl Client {
         if let Some(id) = message.get("id") {
             if matches!(
                 method,
-                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+                "item/commandExecution/requestApproval"
+                    | "item/fileChange/requestApproval"
+                    | "item/tool/requestUserInput"
             ) {
                 let connection = Store {
                     path: self.database.clone(),
@@ -211,6 +219,9 @@ impl Client {
                 .connect()?;
                 let valid = connection.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE thread_id=?1 AND turn_id=?2 AND status IN ('running','waiting_approval'))", params![p["threadId"].as_str(),p["turnId"].as_str()], |row| row.get::<_,bool>(0)).map_err(|e|e.to_string())?;
                 if !valid {
+                    if method == "item/tool/requestUserInput" {
+                        return self.write(json!({"id":id,"result":{"answers":{}}}));
+                    }
                     return self.write(json!({"id":id,"result":{"decision":"decline"}}));
                 }
                 self.approvals
@@ -224,6 +235,15 @@ impl Client {
                 )?;
             } else {
                 self.write(json!({"id":id,"error":{"code":-32601,"message":"AgentCrew does not support this request"}}))?;
+            }
+            return Ok(());
+        }
+        if method == "serverRequest/resolved" {
+            if let Some(req_id) = p.get("requestId") {
+                self.approvals
+                    .lock()
+                    .unwrap()
+                    .retain(|_, value| value.get("id") != Some(req_id));
             }
             return Ok(());
         }

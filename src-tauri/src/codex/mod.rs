@@ -462,9 +462,59 @@ impl Runtime {
         {
             return Err("审批不属于当前会话".into());
         }
-        client.write(json!({"id":request["id"],"result":{"decision":if allow { "accept" } else { "decline" }}}))?;
+        if request["method"] == "item/tool/requestUserInput" {
+            client.write(json!({"id":request["id"],"result":{"answers":{}}}))?;
+        } else {
+            client.write(json!({"id":request["id"],"result":{"decision":if allow { "accept" } else { "decline" }}}))?;
+        }
         approvals.remove(id);
-        store.connect()?.execute("UPDATE codex_sessions SET status='running' WHERE conversation_id=?1 AND status='waiting_approval'", [conversation_id]).map_err(|e| e.to_string())?;
+        let thread_id = s["thread_id"].clone();
+        let has_remaining = approvals
+            .values()
+            .any(|item| item["params"]["threadId"] == thread_id);
+        drop(approvals);
+        if !has_remaining {
+            store.connect()?.execute("UPDATE codex_sessions SET status='running' WHERE conversation_id=?1 AND status='waiting_approval'", [conversation_id]).map_err(|e| e.to_string())?;
+        }
+        crate::events::emit_conversation_sync(conversation_id);
+        Ok(Value::Null)
+    }
+
+    pub fn answer_user_input(
+        &self,
+        store: &Store,
+        conversation_id: &str,
+        id: &str,
+        answers: Value,
+    ) -> Reply {
+        let client = self.client(store)?;
+        let s = session(store, conversation_id)?.ok_or("会话不存在")?;
+        let mut approvals = client.approvals.lock().unwrap();
+        let request = approvals.get(id).ok_or("提问已失效")?;
+        if request["method"] != "item/tool/requestUserInput" {
+            return Err("该请求不是交互式提问".into());
+        }
+        if request["params"]["threadId"] != s["thread_id"]
+            || request["params"]["turnId"] != s["turn_id"]
+            || !active(s["status"].as_str().unwrap_or(""))
+        {
+            return Err("提问不属于当前会话".into());
+        }
+        let payload = if answers.is_object() {
+            answers
+        } else {
+            json!({})
+        };
+        client.write(json!({"id":request["id"],"result":{"answers":payload}}))?;
+        approvals.remove(id);
+        let thread_id = s["thread_id"].clone();
+        let has_remaining = approvals
+            .values()
+            .any(|item| item["params"]["threadId"] == thread_id);
+        drop(approvals);
+        if !has_remaining {
+            store.connect()?.execute("UPDATE codex_sessions SET status='running' WHERE conversation_id=?1 AND status='waiting_approval'", [conversation_id]).map_err(|e| e.to_string())?;
+        }
         crate::events::emit_conversation_sync(conversation_id);
         Ok(Value::Null)
     }
@@ -481,7 +531,15 @@ impl Runtime {
                     .is_some_and(|s| request["params"]["threadId"] == s["thread_id"])
                 {
                     let p = &request["params"];
-                    approvals.push(json!({"id":id,"method":request["method"],"command":p["command"],"reason":p["reason"],"cwd":p["cwd"]}));
+                    approvals.push(json!({
+                        "id": id,
+                        "method": request["method"],
+                        "command": p["command"],
+                        "reason": p["reason"],
+                        "cwd": p["cwd"],
+                        "item_id": p["itemId"],
+                        "questions": p["questions"],
+                    }));
                 }
             }
         }

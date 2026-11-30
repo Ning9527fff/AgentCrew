@@ -112,6 +112,7 @@ pub fn run() {
             agent_commands::agent_snapshot,
             agent_commands::agent_cancel,
             agent_commands::agent_approve,
+            agent_commands::agent_answer_user_input,
             agent_commands::agent_queue_update,
             agent_commands::agent_queue_remove,
             agent_commands::agent_queue_clear,

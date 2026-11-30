@@ -21,6 +21,7 @@ import { formatReplyPreview } from "./replyPreview";
 import GroupMemberStatus from "./GroupMemberStatus";
 import GroupMembers from "./GroupMembers";
 import QueuedMessagesBar from "./QueuedMessagesBar";
+import UserInputCard from "./UserInputCard";
 import { deleteSkillTokenAtCursor, insertSkill, requestedSkills, skillCommandSpans, skillPrefix, type Skill } from "./skills";
 import { createTextPasteAttachment, formatAttachmentSize, isLargeTextPaste, MAX_ATTACHMENTS, prepareAttachments, type Attachment, type SavedAttachment } from "./attachments";
 import { useCopyToClipboard } from "./clipboard";
@@ -510,10 +511,18 @@ export default function ChatStage(p: Props) {
     setPreviewFile({ path: filePath, line });
     setPanel("diff");
   }, []);
+  const userInputRequests = useMemo(
+    () => snapshot.approvals.filter(item => item.method === "item/tool/requestUserInput" && Array.isArray(item.questions) && item.questions.length > 0),
+    [snapshot.approvals],
+  );
+  const standardApprovals = useMemo(
+    () => snapshot.approvals.filter(item => item.method !== "item/tool/requestUserInput"),
+    [snapshot.approvals],
+  );
   const hasMessages = visibleMessages.length > 0;
   const providerWorking = running(snapshot.session?.status);
   const attention = !!task?.members?.some(member => member.error) || !!error || !!snapshot.session?.error || !!probe?.sidebar_warning || !!task && ["blocked", "interrupted"].includes(task.status);
-  const stateText = error ? "操作未完成" : snapshot.compacting_agent || compactingContext ? `正在整理 ${agentName(snapshot.compacting_agent ?? agent)} 的上下文…` : task?.status === "cancelling" ? "正在停止" : snapshot.approvals.length ? `${agentName(snapshot.approvals[0]?.agent_id ?? agent)} 等待你批准` : providerWorking ? `${agentName(executingAgent)} ${statusLabels[snapshot.session?.status ?? "running"] ?? "正在处理"}${task?.status === "paused" ? " · 结束后暂停" : ""}` : !group && snapshot.delegation_active ? "正在执行委派子任务" : sending ? "正在发送" : task ? task.status === "running" ? `${agentName(task.current_agent)} 正在处理` : taskLabels[task.status] ?? task.status : snapshot.session ? statusLabels[snapshot.session.status] ?? "就绪" : connecting ? "正在连接" : ready ? "就绪" : "尚未连接";
+  const stateText = error ? "操作未完成" : snapshot.compacting_agent || compactingContext ? `正在整理 ${agentName(snapshot.compacting_agent ?? agent)} 的上下文…` : task?.status === "cancelling" ? "正在停止" : userInputRequests.length ? `${agentName(userInputRequests[0]?.agent_id ?? agent)} 等待你选择回答` : standardApprovals.length ? `${agentName(standardApprovals[0]?.agent_id ?? agent)} 等待你批准` : providerWorking ? `${agentName(executingAgent)} ${statusLabels[snapshot.session?.status ?? "running"] ?? "正在处理"}${task?.status === "paused" ? " · 结束后暂停" : ""}` : !group && snapshot.delegation_active ? "正在执行委派子任务" : sending ? "正在发送" : task ? task.status === "running" ? `${agentName(task.current_agent)} 正在处理` : taskLabels[task.status] ?? task.status : snapshot.session ? statusLabels[snapshot.session.status] ?? "就绪" : connecting ? "正在连接" : ready ? "就绪" : "尚未连接";
   useEffect(() => {
     drafts.set(scopeKey, { text, files, reply });
     const timer = window.setTimeout(() => {
@@ -864,9 +873,28 @@ export default function ChatStage(p: Props) {
       <div className="composer-area">
         <div className={`chat-status ${attention ? "needs-attention" : ""}`} role="status" aria-live="polite">
           <span className={`presence-dot ${busy ? "connected" : ""}`} /><span className="chat-status-text">{group && task?.members?.length && task.status === "running" && !error && !snapshot.approvals.length ? "群任务正在处理" : p.session?.archived ? "会话已归档，恢复后可继续讨论" : stateText}{task && task.queued_count > 0 ? ` · ${task.queued_count} 项待处理` : ""}{!group && queuedMessages.length > 0 ? ` · ${queuedMessages.length} 条排队${pausedQueueCount > 0 ? "（已暂停）" : ""}` : ""}</span>
-          {(attention || snapshot.approvals.length > 0) && <button type="button" className="status-detail-button" onClick={() => setPanel("status")}>{snapshot.approvals.length ? "查看请求" : "查看详情"}</button>}
+          {(attention || standardApprovals.length > 0) && <button type="button" className="status-detail-button" onClick={() => setPanel("status")}>{standardApprovals.length ? "查看请求" : "查看详情"}</button>}
         </div>
         {group && (busy || taskControllable || attention) && <GroupMemberStatus snapshot={snapshot} members={members} />}
+        {userInputRequests.length > 0 && (
+          <UserInputCard
+            request={userInputRequests[0]}
+            fallbackAgent={agent}
+            acting={acting || sending}
+            onSubmit={answers => void action("agent_answer_user_input", {
+              agent: userInputRequests[0].agent_id ?? agent,
+              id: userInputRequests[0].id,
+              answers,
+              delegatedTaskId: userInputRequests[0].delegated_task_id,
+            })}
+            onSkip={() => void action("agent_answer_user_input", {
+              agent: userInputRequests[0].agent_id ?? agent,
+              id: userInputRequests[0].id,
+              answers: {},
+              delegatedTaskId: userInputRequests[0].delegated_task_id,
+            })}
+          />
+        )}
         {!group && queuedMessages.length > 0 && (
           <QueuedMessagesBar
             items={queuedMessages}
@@ -1108,7 +1136,7 @@ export default function ChatStage(p: Props) {
             {["idle", "awaiting_review"].includes(task.status) && <button type="button" className="primary" disabled={acting} onClick={() => action("group_task_control", { taskId: task.id, action: "accept" })}>确认完成</button>}
           </div>
         </div>}
-        {snapshot.approvals.map(approval => <div className="approval-card" key={approval.id}><div><Icon name="shield" size={18} /><strong>{approval.is_delegated ? `委派子任务 (${agentName(approval.agent_id ?? agent)})` : agentName(approval.agent_id ?? agent)} 需要你批准{approval.method.includes("fileChange") ? "文件修改" : "命令执行"}</strong></div><pre>{approval.command ?? "请检查对话中的文件变更。"}</pre>{approval.cwd && <small>{approval.cwd}</small>}<p>{approval.reason}</p><div className="approval-actions"><button className="outline-button" disabled={acting} onClick={() => action("agent_approve", { agent: approval.agent_id ?? agent, id: approval.id, allow: false, delegatedTaskId: approval.delegated_task_id })}>拒绝</button><button className="primary" disabled={acting} onClick={() => action("agent_approve", { agent: approval.agent_id ?? agent, id: approval.id, allow: true, delegatedTaskId: approval.delegated_task_id })}>批准本次</button></div></div>)}
+        {standardApprovals.map(approval => <div className="approval-card" key={approval.id}><div><Icon name="shield" size={18} /><strong>{approval.is_delegated ? `委派子任务 (${agentName(approval.agent_id ?? agent)})` : agentName(approval.agent_id ?? agent)} 需要你批准{approval.method.includes("fileChange") ? "文件修改" : "命令执行"}</strong></div><pre>{approval.command ?? "请检查对话中的文件变更。"}</pre>{approval.cwd && <small>{approval.cwd}</small>}<p>{approval.reason}</p><div className="approval-actions"><button className="outline-button" disabled={acting} onClick={() => action("agent_approve", { agent: approval.agent_id ?? agent, id: approval.id, allow: false, delegatedTaskId: approval.delegated_task_id })}>拒绝</button><button className="primary" disabled={acting} onClick={() => action("agent_approve", { agent: approval.agent_id ?? agent, id: approval.id, allow: true, delegatedTaskId: approval.delegated_task_id })}>批准本次</button></div></div>)}
         {(error || snapshot.session?.error) && <div className="inline-error" role="alert">{error ?? snapshot.session?.error}</div>}
         {probe?.sidebar_warning && <div className="sync-notice">最近列表同步未完成，私聊仍可使用。{probe.sidebar_warning}</div>}
         {provider === "gemini" && <p className="panel-caption">Gemini 使用自己的 CLI 和原厂登录，当前已开启自动批准模式（无独立沙箱隔离）。</p>}

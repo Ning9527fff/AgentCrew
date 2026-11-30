@@ -344,6 +344,42 @@ pub async fn agent_approve(
 }
 
 #[tauri::command]
+pub async fn agent_answer_user_input(
+    app: tauri::AppHandle,
+    agent: String,
+    project_id: Option<String>,
+    group_id: Option<String>,
+    session_id: Option<String>,
+    id: String,
+    answers: Value,
+    delegated_task_id: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<crate::deepseek::ExecutionGate>();
+        let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+        let store = app.state::<Store>();
+        let kind = agents::ensure_enabled(&store, &agent)?;
+        let adapter = providers::resolve(&kind)?;
+        if let Some(task_id) = delegated_task_id {
+            let worker_cid: String = store
+                .connect()?
+                .query_row(
+                    "SELECT worker_conversation_id FROM delegated_tasks WHERE id=?1",
+                    [&task_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| "未找到指定的委派子任务。".to_string())?;
+            return adapter.answer_user_input(&app, &store, &worker_cid, &id, answers);
+        }
+        let logical = conversation(&store, &agent, group_id.as_deref(), project_id.as_deref(), session_id.as_deref())?;
+        let runtime = agents::binding(&store, &agent, &logical)?;
+        adapter.answer_user_input(&app, &store, &runtime, &id, answers)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn agent_delegated_task_detail(
     app: tauri::AppHandle,
     task_id: String,

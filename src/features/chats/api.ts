@@ -97,6 +97,30 @@ export interface ForkResult {
   session_id: string;
   agent?: string;
 }
+export interface UserInputOption {
+  label: string;
+  description?: string;
+}
+export interface UserInputQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  isOther?: boolean;
+  isSecret?: boolean;
+  options?: UserInputOption[] | null;
+}
+export interface ApprovalItem {
+  agent_id?: string;
+  id: string;
+  method: string;
+  command: string | null;
+  reason: string | null;
+  cwd: string | null;
+  item_id?: string | null;
+  questions?: UserInputQuestion[] | null;
+  delegated_task_id?: string;
+  is_delegated?: boolean;
+}
 export interface Snapshot {
   conversation_id?: string;
   sessions?: Partial<Record<string, Snapshot["session"]>>;
@@ -110,7 +134,7 @@ export interface Snapshot {
   delegation_active?: boolean;
   session: { workspace_path?: string; thread_id: string; status: string; model: string; error: string | null } | null;
   messages: Message[];
-  approvals: { agent_id?: string; id: string; method: string; command: string | null; reason: string | null; cwd: string | null; delegated_task_id?: string; is_delegated?: boolean }[];
+  approvals: ApprovalItem[];
 }
 // In runtime commands groupId identifies the selected execution conversation, including the default session.
 export interface Scope { projectId: string | null; groupId: string | null; sessionId?: string | null; agent?: string }
