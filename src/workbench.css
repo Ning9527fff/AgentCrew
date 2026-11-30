@@ -2722,3 +2722,161 @@ button { -webkit-tap-highlight-color: transparent; }
 }
 .project-archived-toggle:hover,
 .project-archived-toggle.active { background: #e2e8f066; color: var(--accent); }
+
+/* Left-edge conversation turn timeline minimap */
+.message-feed-shell.has-timeline .message-feed {
+  padding-left: calc(var(--chat-gutter) + 10px);
+}
+.turn-timeline {
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+.turn-timeline-rail {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  max-height: min(68%, 420px);
+  overflow-y: auto;
+  scrollbar-width: none;
+  padding: 6px 2px;
+}
+.turn-timeline-rail::-webkit-scrollbar { display: none; }
+.turn-timeline-dot {
+  position: relative;
+  width: 18px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.turn-timeline-dot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 999px;
+}
+.turn-timeline-dot-core {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #94a3b8;
+  transition: transform 140ms ease, background-color 140ms ease, width 140ms ease, height 140ms ease, box-shadow 140ms ease;
+}
+.turn-timeline-dot.is-past .turn-timeline-dot-core {
+  background: #cbd5e1;
+}
+.turn-timeline-dot.is-active .turn-timeline-dot-core {
+  width: 7px;
+  height: 7px;
+  background: #0f172a;
+}
+.turn-timeline-dot.is-hovered .turn-timeline-dot-core,
+.turn-timeline-dot:hover .turn-timeline-dot-core {
+  width: 8px;
+  height: 8px;
+  background: #334155;
+}
+.turn-timeline-dot.is-active.is-hovered .turn-timeline-dot-core,
+.turn-timeline-dot.is-active:hover .turn-timeline-dot-core {
+  background: #0f172a;
+}
+.turn-timeline-dot.is-streaming .turn-timeline-dot-core {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.22);
+}
+.turn-timeline-card {
+  position: absolute;
+  left: 26px;
+  transform: translateY(-50%);
+  width: 316px;
+  max-width: min(316px, calc(100vw - 100px));
+  padding: 13px 16px 12px;
+  border-radius: 14px;
+  border: 1px solid #e2e8f0;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  animation: turn-timeline-card-in 120ms ease-out;
+}
+@keyframes turn-timeline-card-in {
+  from { opacity: 0; transform: translate(-4px, -50%); }
+  to { opacity: 1; transform: translate(0, -50%); }
+}
+.turn-timeline-title {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.45;
+  color: #0f172a;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.turn-timeline-preview {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #475569;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.turn-timeline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+  font-size: 12px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+.turn-timeline-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.turn-timeline-group-badge {
+  color: #4f46e5;
+  background: #eef2ff;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.turn-timeline-time {
+  flex: 0 0 auto;
+  color: #64748b;
+}
+.message-group-block.is-turn-flash .outgoing .message-bubble {
+  animation: turn-jump-flash 1.15s ease-out;
+}
+@keyframes turn-jump-flash {
+  0% { box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.32); }
+  100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); }
+}
+@media (max-width: 720px) {
+  .turn-timeline { display: none; }
+  .message-feed-shell.has-timeline .message-feed { padding-left: var(--chat-gutter); }
+}

@@ -9,6 +9,8 @@ import TaskResults from "./TaskResults";
 import TaskActivity from "./TaskActivity";
 import TurnDiffCard from "./TurnDiffCard";
 import TurnDiffDrawer, { type FilePreviewTarget, type TurnDiffOption } from "./TurnDiffDrawer";
+import TurnTimeline from "./TurnTimeline";
+import { buildTimelineTurns } from "./turn-timeline";
 import { replyBlocks } from "./activity";
 import ProjectAgentPicker from "./ProjectAgentPicker";
 import ModelConfigPopover from "./ModelConfigPopover";
@@ -312,11 +314,14 @@ export default function ChatStage(p: Props) {
   const target = agent;
   const executingAgent = snapshot.agent ?? agent;
   const feed = useRef<HTMLDivElement>(null);
+  const feedShell = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const highlight = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const nearBottom = useRef(true);
   const [following, setFollowing] = useState(true);
+  const [flashingTurnId, setFlashingTurnId] = useState<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
   const programmaticScrollRef = useRef(false);
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
@@ -334,11 +339,35 @@ export default function ChatStage(p: Props) {
     lastScrollTopRef.current = el.scrollTop;
     lastScrollHeightRef.current = el.scrollHeight;
   }, [updateFollowing]);
+  const jumpToTurn = useCallback((turnId: string) => {
+    const el = feed.current;
+    if (!el) return;
+    const targetEl = el.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(turnId)}"]`);
+    if (!targetEl) return;
+    updateFollowing(false);
+    const elRect = el.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const nextTop = Math.max(0, el.scrollTop + (targetRect.top - elRect.top) - 16);
+    el.scrollTo({ top: nextTop, behavior: "smooth" });
+    setFlashingTurnId(turnId);
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setFlashingTurnId(prev => (prev === turnId ? null : prev));
+    }, 1200);
+  }, [updateFollowing]);
   useEffect(() => {
     nearBottom.current = true;
     setFollowing(true);
+    setFlashingTurnId(null);
     lastScrollTopRef.current = 0;
     lastScrollHeightRef.current = 0;
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+    };
   }, [scopeKey]);
   const availableAgents = useAgents();
   const membersKey = group ? group.members.join("\0") : `${agent}\0${availableAgents.map(a => a.id).join("\0")}`;
@@ -463,6 +492,14 @@ export default function ChatStage(p: Props) {
   const visibleMessages = useMemo(
     () => replyBlocks({ ...snapshot, messages: [...snapshot.messages, ...pendingMessages] }, agent),
     [snapshot, pendingMessages, agent],
+  );
+  const timelineTurns = useMemo(
+    () => buildTimelineTurns(visibleMessages, {
+      isGroup: !!group,
+      resolveAgentName: id => agentName(id ?? agent),
+      formatClock: clock,
+    }),
+    [visibleMessages, group, agent],
   );
   const turnDiffOptions: TurnDiffOption[] = useMemo(() => {
     const withDiff = visibleMessages.filter(m => m.role === "assistant" && m.turnDiff);
@@ -773,7 +810,14 @@ export default function ChatStage(p: Props) {
     {resultsOpen && group && scope.groupId && <TaskResults groupId={scope.groupId} latestTask={task} acting={acting} members={members} onClose={() => setResultsOpen(false)} notify={notify} onAction={async value => { if (!task) throw new Error("任务不存在，请刷新后重试。"); await action("group_task_control", { taskId: task.id, action: value }, true); }} />}
     {(p.session || p.isDraft) && group ? <header className="chat-header session-chat-header"><div className="session-chat-lead">{p.sidebarControls}<div className="session-chat-heading"><div className="session-breadcrumb"><button onClick={p.onGroups}><Icon name="group" size={12} />所有群聊</button><span>/</span><span>{group.name}</span><Icon name="right" size={12} /><span>{project?.name ?? "群专用目录"}</span></div><h1 title={title}><span className="session-heading-name">{title}</span>{p.session?.archived && <span className="session-archived-badge">已归档</span>}</h1></div></div><div className="chat-header-actions">{p.onOpenGit && hasGitHistory && <button type="button" className="outline-button" onClick={() => p.onOpenGit?.(gitWorkspacePath || undefined)} title="查看代码变更与 Git (⌘G)"><Icon name="diff" size={16} />代码变更</button>}<button className={`members-trigger ${panel === "members" ? "selected" : ""}`} onClick={() => setPanel(panel === "members" ? null : "members")} aria-label="查看聊天成员"><span className="stacked-avatars">{members.map(id => <Avatar agent={id} small key={id} />)}</span>{members.length} 位 Agent · 你</button>{p.session ? <div className="session-menu-control" ref={sessionMenuRef}><button className="icon-button" aria-label="会话操作" aria-expanded={sessionMenu} aria-controls="session-actions" onClick={() => setSessionMenu(!sessionMenu)}><Icon name="more" size={18} /></button>{sessionMenu && <div className="session-actions" id="session-actions"><button onClick={() => { setSessionMenu(false); p.onRenameSession?.(); }}>重命名会话</button><button disabled={p.sessionSaving || taskControllable} title={taskControllable ? "请先完成或停止当前任务" : undefined} onClick={() => { setSessionMenu(false); p.onArchiveSession?.(); }}>{p.session.archived ? "恢复会话" : "归档会话"}</button><button className="destructive-action" disabled={p.sessionSaving || taskControllable} onClick={() => { setSessionMenu(false); p.onDeleteSession?.(); }}>删除会话</button><hr /><button onClick={() => { setSessionMenu(false); setResultsOpen(true); }}>任务结果</button><button onClick={() => { setSessionMenu(false); onInvite(); }}>群设置</button><button onClick={() => { setSessionMenu(false); onSettings(); }}>连接与设置</button></div>}</div> : <button className="icon-button" aria-label="群设置" onClick={onInvite}><Icon name="settings" size={17} /></button>}</div></header> : <header className="chat-header"><div className="chat-title">{p.sidebarControls}<Avatar agent={group ? "group" : agent} /><div><h1 title={title}>{title}{!group && <span className="node-badge">本地节点</span>}{p.session?.archived && <span className="session-archived-badge">已归档</span>}</h1><p><span className={`presence-dot ${ready ? "connected" : ""}`} />{group ? project ? `关联项目 · ${project.name}` : "本机协作群 · 独立上下文" : project ? project.name : `${agentName(agent)} · 独立会话`}</p></div></div><div className="chat-header-actions">{p.onOpenGit && hasGitHistory && <button type="button" className="outline-button" onClick={() => p.onOpenGit?.(gitWorkspacePath || undefined)} title="查看代码变更与 Git (⌘G)"><Icon name="diff" size={16} />代码变更</button>}<button className={`members-trigger ${panel === "members" ? "selected" : ""}`} onClick={() => setPanel(panel === "members" ? null : "members")} aria-label="查看聊天成员"><span className="stacked-avatars">{sessionMembers.map(id => <Avatar agent={id} small key={id} />)}</span><span>{sessionMembers.length} 位 Agent<span className="members-human"> · 你</span></span><Icon name="down" size={14} /></button>{group && <button type="button" className="outline-button task-results-trigger" onClick={() => setResultsOpen(true)}><Icon name="file" size={17} />任务结果</button>}{group && <button className="outline-button invite-button" onClick={onInvite}><Icon name="settings" size={17} />群设置</button>}{p.session ? <div className="session-menu-control" ref={sessionMenuRef}><button className="icon-button" aria-label="会话操作" aria-expanded={sessionMenu} aria-controls="session-actions" onClick={() => setSessionMenu(!sessionMenu)}><Icon name="more" size={18} /></button>{sessionMenu && <div className="session-actions" id="session-actions"><button onClick={() => { setSessionMenu(false); p.onRenameSession?.(); }}>重命名会话</button><button disabled={p.sessionSaving || busy} title={busy ? "请先完成或停止当前任务" : undefined} onClick={() => { setSessionMenu(false); p.onArchiveSession?.(); }}>{p.session.archived ? "恢复会话" : "归档会话"}</button><button className="destructive-action" disabled={p.sessionSaving || busy} onClick={() => { setSessionMenu(false); p.onDeleteSession?.(); }}>删除会话</button><hr /><button onClick={() => { setSessionMenu(false); onSettings(); }}>连接与设置</button></div>}</div> : <button className="icon-button" aria-label="连接与设置" onClick={onSettings}><Icon name="more" /></button>}</div></header>}
     <div className={`chat-stage-body ${panel === "diff" ? "with-diff-panel" : panel ? "with-panel" : ""}`}><div className="chat-main">
-      <div className="message-feed-shell">
+      <div className={`message-feed-shell ${timelineTurns.length >= 2 ? "has-timeline" : ""}`} ref={feedShell}>
+      <TurnTimeline
+        turns={timelineTurns}
+        isGroup={!!group}
+        feedRef={feed}
+        shellRef={feedShell}
+        onSelectTurn={jumpToTurn}
+      />
       <div
         className={`message-feed ${following ? "is-following" : ""}`}
         ref={feed}
@@ -817,7 +861,7 @@ export default function ChatStage(p: Props) {
         {!hasMessages && <div className="conversation-welcome"><div className={`welcome-mark ${group ? "group-mark" : ""}`}>{group ? <Icon name="group" size={37} /> : <Icon name="spark" size={37} />}</div><h2>{p.isDraft || p.session ? "一个需求，一段新对话" : group ? "围绕一个目标，一起讨论。" : "今天，想一起完成什么？"}</h2><p>{p.isDraft ? "直接输入你的需求，发送首条消息后将自动创建并命名会话。" : p.session ? p.session.archived ? "这个会话已归档，恢复后可继续讨论。" : "告诉成员这次要完成什么。这个会话从空上下文开始。" : group ? "直接发消息，成员会一起协调分工；@ 谁就只交给谁。" : `讨论一个想法，写一段代码，或把手头的事情交给 ${agentName(agent)}。`}</p><div className="prompt-suggestions">{(group ? ["一起梳理这个需求", "帮我检查一下方案"] : ["帮我理清一个想法", "一起开始一个新任务", "帮我检查一段代码"]).map(prompt => <button disabled={!!p.session?.archived} key={prompt} onClick={() => { setText(prompt); input.current?.focus(); }}>{prompt}<Icon name="right" size={14} /></button>)}</div></div>}
         {visibleMessages.map(message => {
           const attachedTasks = !group ? (snapshot.delegated_tasks ?? []).filter(dt => dt.parent_message_id === message.id) : [];
-          return <div key={message.id} className="message-group-block"><article className={`message-row ${message.role === "user" ? "outgoing" : "incoming"}`}><Avatar agent={message.role === "user" ? "me" : message.agent ?? agent} /><div className="message-content"><div className="message-meta"><strong>{author(message)}</strong><time>{clock(message.created_at)}</time><div className="message-actions"><button type="button" disabled={!message.text} onClick={() => quote(message)} aria-label={`回复${message.role === "user" ? "我的" : `${author(message)} 的`}消息`} title="回复"><Icon name="reply" size={14} /></button>{message.role === "assistant" && message.text && desktop && <button type="button" onClick={() => setArchiveTarget({ title: `${title} 结论沉淀`, content: message.text.trim() })} aria-label="沉淀到知识库" title="沉淀到知识库（写入 00-inbox/）"><Icon name="download" size={14} /></button>}{message.role === "assistant" && desktop && <button type="button" onClick={() => void handleForkMessage(message.id)} aria-label="从这里分叉" title="从这里分叉新会话（带入截至本条消息的摘要）"><Icon name="gitBranch" size={14} /></button>}<MessageCopyButton text={message.text} onNotify={notify} /></div></div>{message.role === "assistant" && <TaskActivity block={message} />}{message.text && <div className="message-bubble"><MessageBody text={message.text.trimEnd()} members={members} plainUser={message.role === "user"} onOpenFile={openFilePreview} workspacePath={project?.primary_root ?? snapshot.session?.workspace_path} onNotify={notify} /></div>}{message.role === "assistant" && message.turnDiff && <TurnDiffCard summary={message.turnDiff} active={panel === "diff" && diffTurnId === message.id} activeFile={panel === "diff" && diffTurnId === message.id ? diffFile : null} onViewDiff={filePath => openTurnDiff(message.id, filePath)} onNotify={notify} onReverted={() => setDiffRefresh(v => v + 1)} />}</div></article>{attachedTasks.length > 0 && <div className="delegated-task-list">{attachedTasks.map(dt => <DelegatedTaskCard key={dt.id} task={dt} />)}</div>}</div>;
+          return <div key={message.id} className={`message-group-block${flashingTurnId === message.id ? " is-turn-flash" : ""}`} data-turn-id={message.role === "user" ? message.id : undefined}><article className={`message-row ${message.role === "user" ? "outgoing" : "incoming"}`}><Avatar agent={message.role === "user" ? "me" : message.agent ?? agent} /><div className="message-content"><div className="message-meta"><strong>{author(message)}</strong><time>{clock(message.created_at)}</time><div className="message-actions"><button type="button" disabled={!message.text} onClick={() => quote(message)} aria-label={`回复${message.role === "user" ? "我的" : `${author(message)} 的`}消息`} title="回复"><Icon name="reply" size={14} /></button>{message.role === "assistant" && message.text && desktop && <button type="button" onClick={() => setArchiveTarget({ title: `${title} 结论沉淀`, content: message.text.trim() })} aria-label="沉淀到知识库" title="沉淀到知识库（写入 00-inbox/）"><Icon name="download" size={14} /></button>}{message.role === "assistant" && desktop && <button type="button" onClick={() => void handleForkMessage(message.id)} aria-label="从这里分叉" title="从这里分叉新会话（带入截至本条消息的摘要）"><Icon name="gitBranch" size={14} /></button>}<MessageCopyButton text={message.text} onNotify={notify} /></div></div>{message.role === "assistant" && <TaskActivity block={message} />}{message.text && <div className="message-bubble"><MessageBody text={message.text.trimEnd()} members={members} plainUser={message.role === "user"} onOpenFile={openFilePreview} workspacePath={project?.primary_root ?? snapshot.session?.workspace_path} onNotify={notify} /></div>}{message.role === "assistant" && message.turnDiff && <TurnDiffCard summary={message.turnDiff} active={panel === "diff" && diffTurnId === message.id} activeFile={panel === "diff" && diffTurnId === message.id ? diffFile : null} onViewDiff={filePath => openTurnDiff(message.id, filePath)} onNotify={notify} onReverted={() => setDiffRefresh(v => v + 1)} />}</div></article>{attachedTasks.length > 0 && <div className="delegated-task-list">{attachedTasks.map(dt => <DelegatedTaskCard key={dt.id} task={dt} />)}</div>}</div>;
         })}
         {!group && (snapshot.delegated_tasks ?? []).filter(dt => !visibleMessages.some(m => m.id === dt.parent_message_id)).map(dt => <div key={dt.id} className="delegated-task-list"><DelegatedTaskCard task={dt} /></div>)}
       </div>
