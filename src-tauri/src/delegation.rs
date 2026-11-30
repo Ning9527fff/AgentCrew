@@ -4,9 +4,25 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 
 const MAX_DELEGATION_HOPS: u32 = 20;
+const MAX_RECEIPT_ATTEMPTS: u32 = 5;
+const RECEIPT_RETRY_BACKOFF: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone)]
+struct ReceiptRetryState {
+    attempts: u32,
+    next_retry_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReceiptDeliveryOutcome {
+    Dispatched,
+    RetryScheduled,
+    GaveUp,
+}
 
 #[derive(Debug, Clone)]
 struct WatchEntry {
@@ -54,9 +70,120 @@ pub struct DelegatedTaskDetail {
 }
 
 static WATCH_LIST: OnceLock<Mutex<HashMap<String, WatchEntry>>> = OnceLock::new();
+static RECEIPT_RETRIES: OnceLock<Mutex<HashMap<String, ReceiptRetryState>>> = OnceLock::new();
 
 fn watches() -> &'static Mutex<HashMap<String, WatchEntry>> {
     WATCH_LIST.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn receipt_retries() -> &'static Mutex<HashMap<String, ReceiptRetryState>> {
+    RECEIPT_RETRIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn claim_queued_task(connection: &rusqlite::Connection, task_id: &str) -> Result<bool, String> {
+    let changed = connection
+        .execute(
+            "UPDATE delegated_tasks SET status='running' WHERE id=?1 AND status='queued'",
+            [task_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed == 1)
+}
+
+fn mark_task_failed_if_status(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    expected_status: &str,
+    error: &str,
+) -> Result<bool, String> {
+    let changed = connection
+        .execute(
+            "UPDATE delegated_tasks
+             SET status='failed',
+                 error=?2,
+                 finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE id=?1 AND status=?3",
+            params![task_id, error, expected_status],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed == 1)
+}
+
+fn is_task_cancelled(connection: &rusqlite::Connection, task_id: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT status='cancelled' FROM delegated_tasks WHERE id=?1",
+            [task_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+fn mark_receipts_dispatched(connection: &rusqlite::Connection, task_ids: &[String]) {
+    for tid in task_ids {
+        let _ = connection.execute(
+            "UPDATE delegated_tasks SET receipt_dispatched=1 WHERE id=?1",
+            [tid],
+        );
+    }
+}
+
+fn receipt_in_backoff(
+    retries: &HashMap<String, ReceiptRetryState>,
+    batch_key: &str,
+    now: Instant,
+) -> bool {
+    retries
+        .get(batch_key)
+        .is_some_and(|state| now < state.next_retry_at)
+}
+
+fn finalize_receipt_attempt(
+    connection: &rusqlite::Connection,
+    retries: &mut HashMap<String, ReceiptRetryState>,
+    batch_key: &str,
+    parent_cid: &str,
+    lead_agent: &str,
+    task_ids: &[String],
+    now: Instant,
+    send_result: Result<(), String>,
+) -> ReceiptDeliveryOutcome {
+    match send_result {
+        Ok(()) => {
+            mark_receipts_dispatched(connection, task_ids);
+            retries.remove(batch_key);
+            ReceiptDeliveryOutcome::Dispatched
+        }
+        Err(err) => {
+            let attempts = retries.get(batch_key).map_or(1, |s| s.attempts + 1);
+            if attempts < MAX_RECEIPT_ATTEMPTS {
+                retries.insert(
+                    batch_key.to_owned(),
+                    ReceiptRetryState {
+                        attempts,
+                        next_retry_at: now + RECEIPT_RETRY_BACKOFF,
+                    },
+                );
+                ReceiptDeliveryOutcome::RetryScheduled
+            } else {
+                mark_receipts_dispatched(connection, task_ids);
+                retries.remove(batch_key);
+                let _ = connection.execute(
+                    "INSERT INTO codex_messages(conversation_id, item_id, role, text) VALUES(?1, ?2, 'system', ?3)",
+                    params![
+                        parent_cid,
+                        format!("delegation-receipt-error-{}", uuid::Uuid::new_v4()),
+                        format!("委派子任务已完成，但结果回传给 {lead_agent} 多次失败：{err}")
+                    ],
+                );
+                ReceiptDeliveryOutcome::GaveUp
+            }
+        }
+    }
+}
+
+fn should_skip_cancelled_batch(statuses: &[&str]) -> bool {
+    statuses.iter().any(|s| *s == "cancelled")
 }
 
 pub fn recover(store: &Store) -> Result<(), String> {
@@ -282,6 +409,10 @@ pub fn cancel_all(
     {
         if let Ok(mut guard) = watches().lock() {
             guard.remove(parent_conversation_id);
+        }
+        if let Ok(mut guard) = receipt_retries().lock() {
+            let prefix = format!("{parent_conversation_id}:");
+            guard.retain(|k, _| !k.starts_with(&prefix));
         }
     }
     let connection = store.connect()?;
@@ -655,10 +786,7 @@ pub fn tick(app: &tauri::AppHandle) {
     for (task_id, parent_cid, lead_agent, worker_agent, worker_model, worker_cid, instruction) in queued {
         if worker_model.trim().is_empty() {
             if let Ok(c) = store.connect() {
-                let _ = c.execute(
-                    "UPDATE delegated_tasks SET status='failed', error='未找到可用的模型配置', finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                    [&task_id],
-                );
+                let _ = mark_task_failed_if_status(&c, &task_id, "queued", "未找到可用的模型配置");
             }
             crate::events::emit_conversation_sync(&parent_cid);
             continue;
@@ -667,10 +795,7 @@ pub fn tick(app: &tauri::AppHandle) {
             Ok(k) => k,
             Err(err) => {
                 if let Ok(c) = store.connect() {
-                    let _ = c.execute(
-                        "UPDATE delegated_tasks SET status='failed', error=?2, finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                        params![task_id, err],
-                    );
+                    let _ = mark_task_failed_if_status(&c, &task_id, "queued", &err);
                 }
                 crate::events::emit_conversation_sync(&parent_cid);
                 continue;
@@ -687,19 +812,17 @@ pub fn tick(app: &tauri::AppHandle) {
         };
         if let Err(err) = ensure_worker_conversation(&store, &parent_cid, &worker_agent, &worker_cid) {
             if let Ok(c) = store.connect() {
-                let _ = c.execute(
-                    "UPDATE delegated_tasks SET status='failed', error=?2, finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                    params![task_id, err],
-                );
+                let _ = mark_task_failed_if_status(&c, &task_id, "queued", &err);
             }
             crate::events::emit_conversation_sync(&parent_cid);
             continue;
         }
-        if let Ok(c) = store.connect() {
-            let _ = c.execute(
-                "UPDATE delegated_tasks SET status='running' WHERE id=?1 AND status='queued'",
-                [&task_id],
-            );
+        let claimed = store
+            .connect()
+            .and_then(|c| claim_queued_task(&c, &task_id))
+            .unwrap_or(false);
+        if !claimed {
+            continue;
         }
         let worker_prompt = format!(
             "来自主负责人 {lead_agent} 的按需委派子任务。\n\
@@ -709,12 +832,22 @@ pub fn tick(app: &tauri::AppHandle) {
         let send_res = providers::resolve(&kind).and_then(|adapter| {
             adapter.send_with_context(app, &store, &worker_cid, &worker_model, &worker_prompt, "user", None)
         });
-        if let Err(err) = send_res {
-            if let Ok(c) = store.connect() {
-                let _ = c.execute(
-                    "UPDATE delegated_tasks SET status='failed', error=?2, finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                    params![task_id, err],
-                );
+        match send_res {
+            Err(err) => {
+                if let Ok(c) = store.connect() {
+                    let _ = mark_task_failed_if_status(&c, &task_id, "running", &err);
+                }
+            }
+            Ok(_) => {
+                let cancelled_during_launch = store
+                    .connect()
+                    .map(|c| is_task_cancelled(&c, &task_id))
+                    .unwrap_or(false);
+                if cancelled_during_launch {
+                    if let Ok(adapter) = providers::resolve(&kind) {
+                        let _ = adapter.cancel(app, &store, &worker_cid);
+                    }
+                }
             }
         }
         crate::events::emit_conversation_sync(&parent_cid);
@@ -761,7 +894,7 @@ pub fn tick(app: &tauri::AppHandle) {
             let _ = c.execute(
                 "UPDATE delegated_tasks
                  SET status=?2, error=COALESCE(error,?3), finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                 WHERE id=?1",
+                 WHERE id=?1 AND status='running'",
                 params![task_id, final_status, err_msg],
             );
         } else {
@@ -777,7 +910,7 @@ pub fn tick(app: &tauri::AppHandle) {
             let _ = c.execute(
                 "UPDATE delegated_tasks
                  SET status='completed', summary=?2, finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                 WHERE id=?1",
+                 WHERE id=?1 AND status='running'",
                 params![task_id, summary.unwrap_or_default()],
             );
         }
@@ -859,12 +992,24 @@ pub fn tick(app: &tauri::AppHandle) {
         let lead_agent = items[0].1.clone();
         let lead_model = items[0].2.clone();
         let max_hop = items.iter().map(|i| i.9).max().unwrap_or(1);
+        let task_ids: Vec<String> = items.iter().map(|i| i.0.clone()).collect();
+        let statuses: Vec<&str> = items.iter().map(|i| i.6.as_str()).collect();
+        let batch_key = format!("{parent_cid}:{}", parent_msg_id.as_deref().unwrap_or(""));
 
         // If any task was cancelled by user, do not wake lead agent; just mark receipt_dispatched=1.
-        if items.iter().all(|i| i.6 == "cancelled") {
-            for (tid, ..) in &items {
-                let _ = c.execute("UPDATE delegated_tasks SET receipt_dispatched=1 WHERE id=?1", [tid]);
+        if should_skip_cancelled_batch(&statuses) {
+            mark_receipts_dispatched(&c, &task_ids);
+            if let Ok(mut guard) = receipt_retries().lock() {
+                guard.remove(&batch_key);
             }
+            continue;
+        }
+        let now = Instant::now();
+        let in_backoff = receipt_retries()
+            .lock()
+            .map(|guard| receipt_in_backoff(&guard, &batch_key, now))
+            .unwrap_or(false);
+        if in_backoff {
             continue;
         }
         if chat_queue::session_status(app, &store, &lead_agent, &parent_cid)
@@ -903,11 +1048,7 @@ pub fn tick(app: &tauri::AppHandle) {
             )
             .unwrap_or(0);
 
-        for (tid, ..) in &items {
-            let _ = c.execute("UPDATE delegated_tasks SET receipt_dispatched=1 WHERE id=?1", [tid]);
-        }
-
-        let _ = agents::send_with_context(
+        let send_result = agents::send_with_context(
             app,
             &store,
             &lead_agent,
@@ -916,9 +1057,40 @@ pub fn tick(app: &tauri::AppHandle) {
             &receipt,
             "user",
             None,
-        );
-        watch_next_hop(&parent_cid, &lead_agent, &lead_model, seq_before, max_hop);
-        crate::events::emit_conversation_sync(&parent_cid);
+        )
+        .map(|_| ());
+
+        let outcome = match receipt_retries().lock() {
+            Ok(mut guard) => finalize_receipt_attempt(
+                &c,
+                &mut guard,
+                &batch_key,
+                &parent_cid,
+                &lead_agent,
+                &task_ids,
+                Instant::now(),
+                send_result,
+            ),
+            Err(_) => {
+                if send_result.is_ok() {
+                    mark_receipts_dispatched(&c, &task_ids);
+                    ReceiptDeliveryOutcome::Dispatched
+                } else {
+                    ReceiptDeliveryOutcome::RetryScheduled
+                }
+            }
+        };
+
+        match outcome {
+            ReceiptDeliveryOutcome::Dispatched => {
+                watch_next_hop(&parent_cid, &lead_agent, &lead_model, seq_before, max_hop);
+                crate::events::emit_conversation_sync(&parent_cid);
+            }
+            ReceiptDeliveryOutcome::GaveUp => {
+                crate::events::emit_conversation_sync(&parent_cid);
+            }
+            ReceiptDeliveryOutcome::RetryScheduled => {}
+        }
     }
 }
 
@@ -926,23 +1098,27 @@ pub fn tick(app: &tauri::AppHandle) {
 mod tests {
     use super::*;
 
+    fn insert_task(conn: &rusqlite::Connection, id: &str, parent_cid: &str, status: &str) {
+        conn.execute(
+            "INSERT OR IGNORE INTO conversations(id, workspace_path) VALUES(?1, '/tmp')",
+            [parent_cid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO delegated_tasks(id,parent_conversation_id,parent_message_id,lead_agent,lead_model,worker_agent,worker_model,worker_conversation_id,instruction,status)
+             VALUES(?1,?2,'msg-1','codex','m1','gemini','m2',?3,'do x',?4)",
+            params![id, parent_cid, format!("w-{id}"), status],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn delegation_recover_marks_inflight_as_interrupted_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("test.sqlite")).unwrap();
         let conn = store.connect().unwrap();
-        conn.execute(
-            "INSERT INTO delegated_tasks(id,parent_conversation_id,lead_agent,lead_model,worker_agent,worker_model,worker_conversation_id,instruction,status)
-             VALUES('t1','p1','codex','m1','gemini','m2','w1','do x','running')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO delegated_tasks(id,parent_conversation_id,lead_agent,lead_model,worker_agent,worker_model,worker_conversation_id,instruction,status)
-             VALUES('t2','p1','codex','m1','gemini','m2','w2','do y','completed')",
-            [],
-        )
-        .unwrap();
+        insert_task(&conn, "t1", "p1", "running");
+        insert_task(&conn, "t2", "p1", "completed");
         assert!(has_active(&store, "p1").unwrap());
         recover(&store).unwrap();
         assert!(!has_active(&store, "p1").unwrap());
@@ -954,5 +1130,155 @@ mod tests {
             .unwrap();
         assert_eq!(s1, "interrupted_unknown");
         assert_eq!(s2, "completed");
+    }
+
+    #[test]
+    fn claim_queued_task_rejects_cancelled_and_preserves_cancelled_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("claim.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        insert_task(&conn, "t-queued", "p1", "queued");
+        insert_task(&conn, "t-cancelled", "p1", "cancelled");
+
+        assert!(claim_queued_task(&conn, "t-queued").unwrap());
+        // Second claim on an already running task must fail.
+        assert!(!claim_queued_task(&conn, "t-queued").unwrap());
+        // Cancelled task must never be claimed for launch.
+        assert!(!claim_queued_task(&conn, "t-cancelled").unwrap());
+        assert!(is_task_cancelled(&conn, "t-cancelled"));
+
+        // Marking failed only applies to the expected status and never overwrites cancelled.
+        assert!(!mark_task_failed_if_status(&conn, "t-cancelled", "running", "boom").unwrap());
+        let cancelled_status: String = conn
+            .query_row(
+                "SELECT status FROM delegated_tasks WHERE id='t-cancelled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cancelled_status, "cancelled");
+    }
+
+    #[test]
+    fn receipt_delivery_retries_on_failure_and_marks_dispatched_only_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("receipt-retry.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        insert_task(&conn, "t1", "p1", "completed");
+        let task_ids = vec!["t1".to_owned()];
+        let mut retries = HashMap::new();
+        let t0 = Instant::now();
+
+        let first = finalize_receipt_attempt(
+            &conn,
+            &mut retries,
+            "p1:msg-1",
+            "p1",
+            "codex",
+            &task_ids,
+            t0,
+            Err("temporary error".to_owned()),
+        );
+        assert_eq!(first, ReceiptDeliveryOutcome::RetryScheduled);
+        assert!(receipt_in_backoff(&retries, "p1:msg-1", t0 + Duration::from_secs(1)));
+        assert!(!receipt_in_backoff(
+            &retries,
+            "p1:msg-1",
+            t0 + RECEIPT_RETRY_BACKOFF
+        ));
+
+        let dispatched_after_fail: i64 = conn
+            .query_row(
+                "SELECT receipt_dispatched FROM delegated_tasks WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatched_after_fail, 0);
+
+        let second = finalize_receipt_attempt(
+            &conn,
+            &mut retries,
+            "p1:msg-1",
+            "p1",
+            "codex",
+            &task_ids,
+            t0 + RECEIPT_RETRY_BACKOFF,
+            Ok(()),
+        );
+        assert_eq!(second, ReceiptDeliveryOutcome::Dispatched);
+        assert!(!retries.contains_key("p1:msg-1"));
+
+        let dispatched_after_ok: i64 = conn
+            .query_row(
+                "SELECT receipt_dispatched FROM delegated_tasks WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatched_after_ok, 1);
+    }
+
+    #[test]
+    fn receipt_delivery_gives_up_after_max_attempts_and_records_system_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("receipt-giveup.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        insert_task(&conn, "t1", "p1", "completed");
+        let task_ids = vec!["t1".to_owned()];
+        let mut retries = HashMap::new();
+        let t0 = Instant::now();
+
+        for attempt in 1..MAX_RECEIPT_ATTEMPTS {
+            let outcome = finalize_receipt_attempt(
+                &conn,
+                &mut retries,
+                "p1:msg-1",
+                "p1",
+                "codex",
+                &task_ids,
+                t0 + RECEIPT_RETRY_BACKOFF * attempt,
+                Err("lead agent disabled".to_owned()),
+            );
+            assert_eq!(outcome, ReceiptDeliveryOutcome::RetryScheduled);
+        }
+
+        let final_outcome = finalize_receipt_attempt(
+            &conn,
+            &mut retries,
+            "p1:msg-1",
+            "p1",
+            "codex",
+            &task_ids,
+            t0 + RECEIPT_RETRY_BACKOFF * MAX_RECEIPT_ATTEMPTS,
+            Err("lead agent disabled".to_owned()),
+        );
+        assert_eq!(final_outcome, ReceiptDeliveryOutcome::GaveUp);
+        assert!(!retries.contains_key("p1:msg-1"));
+
+        let dispatched: i64 = conn
+            .query_row(
+                "SELECT receipt_dispatched FROM delegated_tasks WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatched, 1);
+
+        let sys_msg: String = conn
+            .query_row(
+                "SELECT text FROM codex_messages WHERE conversation_id='p1' AND role='system' ORDER BY sequence DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sys_msg.contains("lead agent disabled"));
+    }
+
+    #[test]
+    fn cancelled_batch_skips_lead_wakeup_when_any_task_cancelled() {
+        assert!(should_skip_cancelled_batch(&["cancelled"]));
+        assert!(should_skip_cancelled_batch(&["completed", "cancelled"]));
+        assert!(!should_skip_cancelled_batch(&["completed", "failed"]));
     }
 }
