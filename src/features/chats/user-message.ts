@@ -1,15 +1,19 @@
 import type { Agent } from "./api";
 import { skillCommandSpans } from "./skills";
 
+export type UserImageToken =
+  | { type: "image"; command: "image_read" | "attachment_read"; id: string; alt: string }
+  | { type: "inline-image"; src: string; alt: string };
+
 export type UserMessageBlock =
   | { type: "reply"; text: string }
   | { type: "code"; language?: string; code: string }
+  | { type: "images"; items: UserImageToken[] }
   | { type: "text"; text: string; offset: number };
 
 export type UserInlineToken =
   | { type: "text"; value: string }
-  | { type: "image"; command: "image_read" | "attachment_read"; id: string; alt: string }
-  | { type: "inline-image"; src: string; alt: string }
+  | UserImageToken
   | { type: "skill"; name: string; value: string }
   | { type: "mention"; value: string; self: boolean; title: string };
 
@@ -42,6 +46,45 @@ function splitLinesWithOffsets(source: string, startOffset: number): LineSlice[]
   return lines;
 }
 
+function toUserImageToken(match: RegExpExecArray): UserImageToken | null {
+  const alt = match[1];
+  const kind = match[2]?.toLowerCase();
+  const id = match[3]?.toLowerCase();
+  const inlineDataUrl = match[4];
+  if (kind && id) {
+    return {
+      type: "image",
+      command: kind === "ai-gent-attachment" ? "attachment_read" : "image_read",
+      id,
+      alt: alt || (kind === "ai-gent-attachment" ? "图片附件" : "生成的图片"),
+    };
+  }
+  if (inlineDataUrl) {
+    return {
+      type: "inline-image",
+      src: inlineDataUrl,
+      alt: alt || "图片附件",
+    };
+  }
+  return null;
+}
+
+function parseImageOnlyLine(line: string): UserImageToken[] | null {
+  LOCAL_MEDIA_RE.lastIndex = 0;
+  const images: UserImageToken[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LOCAL_MEDIA_RE.exec(line)) !== null) {
+    if (line.slice(cursor, match.index).trim().length > 0) return null;
+    const token = toUserImageToken(match);
+    if (!token) return null;
+    images.push(token);
+    cursor = match.index + match[0].length;
+  }
+  if (images.length === 0 || line.slice(cursor).trim().length > 0) return null;
+  return images;
+}
+
 export function parseUserMessage(source: string): UserMessageBlock[] {
   const blocks: UserMessageBlock[] = [];
   let cursor = 0;
@@ -57,6 +100,7 @@ export function parseUserMessage(source: string): UserMessageBlock[] {
   const lines = splitLinesWithOffsets(source, cursor);
   let textStart: number | null = null;
   let textEnd = cursor;
+  let pendingImages: UserImageToken[] = [];
 
   const flushText = () => {
     if (textStart === null) return;
@@ -68,6 +112,12 @@ export function parseUserMessage(source: string): UserMessageBlock[] {
       blocks.push({ type: "text", text: trimmed, offset: textStart + leadingLen });
     }
     textStart = null;
+  };
+
+  const flushImages = () => {
+    if (pendingImages.length === 0) return;
+    blocks.push({ type: "images", items: pendingImages });
+    pendingImages = [];
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -89,6 +139,7 @@ export function parseUserMessage(source: string): UserMessageBlock[] {
 
       if (closeIndex !== -1) {
         flushText();
+        flushImages();
         const codeLines = lines.slice(i + 1, closeIndex).map(item => item.content);
         blocks.push({ type: "code", language, code: codeLines.join("\n") });
         i = closeIndex;
@@ -96,11 +147,26 @@ export function parseUserMessage(source: string): UserMessageBlock[] {
       }
     }
 
+    const lineImages = parseImageOnlyLine(line.content);
+    if (lineImages) {
+      flushText();
+      pendingImages.push(...lineImages);
+      continue;
+    }
+
+    if (pendingImages.length > 0) {
+      if (line.content.trim().length === 0) {
+        continue;
+      }
+      flushImages();
+    }
+
     if (textStart === null) textStart = line.start;
     textEnd = line.nextStart;
   }
 
   flushText();
+  flushImages();
   return blocks;
 }
 

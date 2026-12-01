@@ -561,6 +561,17 @@ export default memo(function MessageBody({
               </MarkdownCodeBlock>
             );
           }
+          if (block.type === "images") {
+            return (
+              <div key={`images-${blockIndex}`} className="message-image-grid">
+                {block.items.map((item, imageIndex) =>
+                  item.type === "image"
+                    ? <LocalImage key={imageIndex} id={item.id} alt={item.alt} command={item.command} />
+                    : <PreviewImage key={imageIndex} src={item.src} alt={item.alt} />,
+                )}
+              </div>
+            );
+          }
           const tokens = tokenizeUserText(block.text, text, block.offset, mentionAgents);
           return (
             <p key={`text-${blockIndex}`}>

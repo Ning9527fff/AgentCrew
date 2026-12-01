@@ -257,3 +257,13 @@ test("renders standalone :codex-file-citation directives as artifact cards and i
   assert.ok(preview.includes("[文件: 服装工序单价管理_第四版.xlsx]"), preview);
   assert.doesNotMatch(preview, /:codex-file-citation/);
 });
+
+test("groups consecutive standalone user message images into a single horizontal image grid", () => {
+  const renderUser = text => renderToStaticMarkup(createElement(MessageBody, { text, plainUser: true }));
+  const png1 = "data:image/png;base64,iVBORw0KGgo=";
+  const png2 = "data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const html = renderUser(`你看这两张表：\n\n![表1](${png1})\n\n![表2](${png2})`);
+  assert.match(html, /<p>你看这两张表：<\/p><div class="message-image-grid">/);
+  assert.equal((html.match(/class="message-image-grid"/g) ?? []).length, 1);
+  assert.equal((html.match(/class="message-image-thumbnail"/g) ?? []).length, 2);
+});
