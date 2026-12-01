@@ -1347,18 +1347,27 @@ impl Runtime {
     pub fn cancel(&self, store: &Store, conversation: &str) -> Reply {
         self.ensure_reaper();
         let _operation = self.operation.lock().map_err(|e| e.to_string())?;
-        let slots = self.clients.lock().map_err(|e| e.to_string())?;
-        let client = slots
-            .get(conversation)
-            .cloned()
-            .ok_or("Gemini 当前会话进程已断开；不能确认已取消。")?;
-        drop(slots);
-        let turn = client.turn_id.lock().map_err(|e| e.to_string())?.clone();
-        if !session(store, conversation)?["status"]
-            .as_str()
-            .is_some_and(codex::active)
-        {
+        let current = session(store, conversation)?;
+        let current_status = current["status"].as_str().unwrap_or("");
+        if !codex::active(current_status) {
             return Err("当前没有正在执行的 Gemini 任务。".into());
+        }
+        let slots = self.clients.lock().map_err(|e| e.to_string())?;
+        let maybe_client = slots.get(conversation).cloned();
+        drop(slots);
+        let Some(client) = maybe_client else {
+            if current_status == "starting" {
+                let turn = current["turn_id"].as_str().unwrap_or("");
+                set_status(store, conversation, turn, "cancelled", None)?;
+                return Ok(json!({"cancelled": true}));
+            }
+            return Err("Gemini 当前会话进程已断开；不能确认已取消。".into());
+        };
+        let turn = client.turn_id.lock().map_err(|e| e.to_string())?.clone();
+        if current_status == "starting" && turn.is_empty() {
+            let db_turn = current["turn_id"].as_str().unwrap_or("");
+            set_status(store, conversation, db_turn, "cancelled", None)?;
+            return Ok(json!({"cancelled": true}));
         }
         set_status(store, conversation, &turn, "cancel_requested", None)?;
         let id = client.session_id.lock().map_err(|e| e.to_string())?.clone();

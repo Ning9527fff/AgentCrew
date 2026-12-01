@@ -17,6 +17,24 @@ struct ReceiptRetryState {
     next_retry_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct InFlightReceipt {
+    parent_cid: String,
+    lead_agent: String,
+    lead_model: String,
+    task_ids: Vec<String>,
+    seq_before: i64,
+    max_hop: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InFlightReceiptState {
+    Pending,
+    Confirmed,
+    Cancelled,
+    StartupFailed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReceiptDeliveryOutcome {
     Dispatched,
@@ -71,6 +89,8 @@ pub struct DelegatedTaskDetail {
 
 static WATCH_LIST: OnceLock<Mutex<HashMap<String, WatchEntry>>> = OnceLock::new();
 static RECEIPT_RETRIES: OnceLock<Mutex<HashMap<String, ReceiptRetryState>>> = OnceLock::new();
+static IN_FLIGHT_RECEIPTS: OnceLock<Mutex<HashMap<String, InFlightReceipt>>> = OnceLock::new();
+static PENDING_CANCELS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
 
 fn watches() -> &'static Mutex<HashMap<String, WatchEntry>> {
     WATCH_LIST.get_or_init(|| Mutex::new(HashMap::new()))
@@ -78,6 +98,107 @@ fn watches() -> &'static Mutex<HashMap<String, WatchEntry>> {
 
 fn receipt_retries() -> &'static Mutex<HashMap<String, ReceiptRetryState>> {
     RECEIPT_RETRIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn in_flight_receipts() -> &'static Mutex<HashMap<String, InFlightReceipt>> {
+    IN_FLIGHT_RECEIPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_cancels() -> &'static Mutex<HashMap<String, (String, String)>> {
+    PENDING_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_cancel_outcome(
+    pending: &mut HashMap<String, (String, String)>,
+    task_id: &str,
+    worker_agent: &str,
+    worker_cid: &str,
+    cancel_result: Result<(), String>,
+    session_still_active: bool,
+) -> bool {
+    if cancel_result.is_ok() || !session_still_active {
+        pending.remove(task_id);
+        true
+    } else {
+        pending.insert(
+            task_id.to_owned(),
+            (worker_agent.to_owned(), worker_cid.to_owned()),
+        );
+        false
+    }
+}
+
+fn try_cancel_worker(
+    app: &tauri::AppHandle,
+    store: &Store,
+    task_id: &str,
+    worker_agent: &str,
+    worker_cid: &str,
+) {
+    let cancel_result = agents::provider(store, worker_agent)
+        .and_then(|kind| providers::resolve(&kind))
+        .and_then(|adapter| adapter.cancel(app, store, worker_cid).map(|_| ()));
+    let session_still_active = if cancel_result.is_ok() {
+        false
+    } else {
+        chat_queue::session_status(app, store, worker_agent, worker_cid)
+            .ok()
+            .flatten()
+            .as_deref()
+            .map_or(true, crate::codex::active)
+    };
+    if let Ok(mut guard) = pending_cancels().lock() {
+        record_cancel_outcome(
+            &mut guard,
+            task_id,
+            worker_agent,
+            worker_cid,
+            cancel_result,
+            session_still_active,
+        );
+    }
+}
+
+fn evaluate_inflight_receipt(
+    status: Option<&str>,
+    error: Option<&str>,
+    has_new_output: bool,
+) -> InFlightReceiptState {
+    if has_new_output {
+        return InFlightReceiptState::Confirmed;
+    }
+    match status {
+        Some("starting") => InFlightReceiptState::Pending,
+        Some("running" | "waiting_approval" | "completed" | "idle") => {
+            InFlightReceiptState::Confirmed
+        }
+        Some("cancelled") => InFlightReceiptState::Cancelled,
+        Some("failed" | "interrupted") => InFlightReceiptState::StartupFailed(
+            error
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("主 Agent 后台启动失败")
+                .to_owned(),
+        ),
+        _ => InFlightReceiptState::StartupFailed("主 Agent 会话状态不可用".to_owned()),
+    }
+}
+
+fn has_new_lead_output(
+    connection: &rusqlite::Connection,
+    parent_cid: &str,
+    lead_agent: &str,
+    seq_before: i64,
+) -> bool {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM codex_messages
+                WHERE conversation_id=?1 AND agent=?2 AND role IN ('assistant','tool','thinking') AND sequence>?3
+            )",
+            params![parent_cid, lead_agent, seq_before],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
 }
 
 fn claim_queued_task(connection: &rusqlite::Connection, task_id: &str) -> Result<bool, String> {
@@ -410,8 +531,11 @@ pub fn cancel_all(
         if let Ok(mut guard) = watches().lock() {
             guard.remove(parent_conversation_id);
         }
+        let prefix = format!("{parent_conversation_id}:");
         if let Ok(mut guard) = receipt_retries().lock() {
-            let prefix = format!("{parent_conversation_id}:");
+            guard.retain(|k, _| !k.starts_with(&prefix));
+        }
+        if let Ok(mut guard) = in_flight_receipts().lock() {
             guard.retain(|k, _| !k.starts_with(&prefix));
         }
     }
@@ -437,11 +561,6 @@ pub fn cancel_all(
     drop(stmt);
 
     for (task_id, worker_agent, worker_cid) in active {
-        if let Ok(kind) = agents::provider(store, &worker_agent) {
-            if let Ok(adapter) = providers::resolve(&kind) {
-                let _ = adapter.cancel(app, store, &worker_cid);
-            }
-        }
         let _ = connection.execute(
             "UPDATE delegated_tasks
              SET status='cancelled',
@@ -450,6 +569,7 @@ pub fn cancel_all(
              WHERE id=?1 AND status IN ('queued','launching','running')",
             [&task_id],
         );
+        try_cancel_worker(app, store, &task_id, &worker_agent, &worker_cid);
     }
     crate::events::emit_conversation_sync(parent_conversation_id);
     Ok(())
@@ -659,6 +779,103 @@ fn worker_tool_evidence(store: &Store, worker_conversation_id: &str) -> String {
 pub fn tick(app: &tauri::AppHandle) {
     let store = app.state::<Store>();
 
+    // Step 0: retry any worker cancellations that failed during startup.
+    let cancels: Vec<(String, String, String)> = pending_cancels()
+        .lock()
+        .map(|g| {
+            g.iter()
+                .map(|(tid, (agent, cid))| (tid.clone(), agent.clone(), cid.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (task_id, worker_agent, worker_cid) in cancels {
+        try_cancel_worker(app, &store, &task_id, &worker_agent, &worker_cid);
+    }
+
+    // Step 0.5: confirm or retry in-flight async receipts once provider startup settles.
+    let inflight: Vec<(String, InFlightReceipt)> = in_flight_receipts()
+        .lock()
+        .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    for (batch_key, entry) in inflight {
+        let session_snapshot = agents::provider(&store, &entry.lead_agent)
+            .and_then(|kind| providers::resolve(&kind))
+            .and_then(|adapter| adapter.session(app, &store, &entry.parent_cid))
+            .ok();
+        let status = session_snapshot
+            .as_ref()
+            .and_then(|s| s["status"].as_str());
+        let error = session_snapshot
+            .as_ref()
+            .and_then(|s| s["error"].as_str());
+        let Ok(c) = store.connect() else {
+            continue;
+        };
+        let has_output =
+            has_new_lead_output(&c, &entry.parent_cid, &entry.lead_agent, entry.seq_before);
+        match evaluate_inflight_receipt(status, error, has_output) {
+            InFlightReceiptState::Pending => {}
+            InFlightReceiptState::Confirmed => {
+                if let Ok(mut guard) = in_flight_receipts().lock() {
+                    guard.remove(&batch_key);
+                }
+                if let Ok(mut guard) = receipt_retries().lock() {
+                    finalize_receipt_attempt(
+                        &c,
+                        &mut guard,
+                        &batch_key,
+                        &entry.parent_cid,
+                        &entry.lead_agent,
+                        &entry.task_ids,
+                        Instant::now(),
+                        Ok(()),
+                    );
+                } else {
+                    mark_receipts_dispatched(&c, &entry.task_ids);
+                }
+                watch_next_hop(
+                    &entry.parent_cid,
+                    &entry.lead_agent,
+                    &entry.lead_model,
+                    entry.seq_before,
+                    entry.max_hop,
+                );
+                crate::events::emit_conversation_sync(&entry.parent_cid);
+            }
+            InFlightReceiptState::Cancelled => {
+                if let Ok(mut guard) = in_flight_receipts().lock() {
+                    guard.remove(&batch_key);
+                }
+                mark_receipts_dispatched(&c, &entry.task_ids);
+                if let Ok(mut guard) = receipt_retries().lock() {
+                    guard.remove(&batch_key);
+                }
+                crate::events::emit_conversation_sync(&entry.parent_cid);
+            }
+            InFlightReceiptState::StartupFailed(err) => {
+                if let Ok(mut guard) = in_flight_receipts().lock() {
+                    guard.remove(&batch_key);
+                }
+                let outcome = match receipt_retries().lock() {
+                    Ok(mut guard) => finalize_receipt_attempt(
+                        &c,
+                        &mut guard,
+                        &batch_key,
+                        &entry.parent_cid,
+                        &entry.lead_agent,
+                        &entry.task_ids,
+                        Instant::now(),
+                        Err(err),
+                    ),
+                    Err(_) => ReceiptDeliveryOutcome::RetryScheduled,
+                };
+                if outcome == ReceiptDeliveryOutcome::GaveUp {
+                    crate::events::emit_conversation_sync(&entry.parent_cid);
+                }
+            }
+        }
+    }
+
     // Step A: check watched single-chat conversations for completed lead turns containing dispatch blocks.
     let entries: Vec<WatchEntry> = watches()
         .lock()
@@ -844,9 +1061,7 @@ pub fn tick(app: &tauri::AppHandle) {
                     .map(|c| is_task_cancelled(&c, &task_id))
                     .unwrap_or(false);
                 if cancelled_during_launch {
-                    if let Ok(adapter) = providers::resolve(&kind) {
-                        let _ = adapter.cancel(app, &store, &worker_cid);
-                    }
+                    try_cancel_worker(app, &store, &task_id, &worker_agent, &worker_cid);
                 }
             }
         }
@@ -1002,6 +1217,16 @@ pub fn tick(app: &tauri::AppHandle) {
             if let Ok(mut guard) = receipt_retries().lock() {
                 guard.remove(&batch_key);
             }
+            if let Ok(mut guard) = in_flight_receipts().lock() {
+                guard.remove(&batch_key);
+            }
+            continue;
+        }
+        let already_inflight = in_flight_receipts()
+            .lock()
+            .map(|guard| guard.contains_key(&batch_key))
+            .unwrap_or(false);
+        if already_inflight {
             continue;
         }
         let now = Instant::now();
@@ -1057,39 +1282,66 @@ pub fn tick(app: &tauri::AppHandle) {
             &receipt,
             "user",
             None,
-        )
-        .map(|_| ());
+        );
 
-        let outcome = match receipt_retries().lock() {
-            Ok(mut guard) => finalize_receipt_attempt(
-                &c,
-                &mut guard,
-                &batch_key,
-                &parent_cid,
-                &lead_agent,
-                &task_ids,
-                Instant::now(),
-                send_result,
-            ),
-            Err(_) => {
-                if send_result.is_ok() {
-                    mark_receipts_dispatched(&c, &task_ids);
-                    ReceiptDeliveryOutcome::Dispatched
-                } else {
-                    ReceiptDeliveryOutcome::RetryScheduled
+        match send_result {
+            Ok(reply) if reply["status"].as_str() == Some("starting") => {
+                // Provider launched asynchronously; keep receipt_dispatched=0 until startup is confirmed.
+                if let Ok(mut guard) = in_flight_receipts().lock() {
+                    guard.insert(
+                        batch_key,
+                        InFlightReceipt {
+                            parent_cid: parent_cid.clone(),
+                            lead_agent,
+                            lead_model,
+                            task_ids,
+                            seq_before,
+                            max_hop,
+                        },
+                    );
+                }
+                crate::events::emit_conversation_sync(&parent_cid);
+            }
+            Ok(_) => {
+                let outcome = match receipt_retries().lock() {
+                    Ok(mut guard) => finalize_receipt_attempt(
+                        &c,
+                        &mut guard,
+                        &batch_key,
+                        &parent_cid,
+                        &lead_agent,
+                        &task_ids,
+                        Instant::now(),
+                        Ok(()),
+                    ),
+                    Err(_) => {
+                        mark_receipts_dispatched(&c, &task_ids);
+                        ReceiptDeliveryOutcome::Dispatched
+                    }
+                };
+                if outcome == ReceiptDeliveryOutcome::Dispatched {
+                    watch_next_hop(&parent_cid, &lead_agent, &lead_model, seq_before, max_hop);
+                    crate::events::emit_conversation_sync(&parent_cid);
                 }
             }
-        };
-
-        match outcome {
-            ReceiptDeliveryOutcome::Dispatched => {
-                watch_next_hop(&parent_cid, &lead_agent, &lead_model, seq_before, max_hop);
-                crate::events::emit_conversation_sync(&parent_cid);
+            Err(err) => {
+                let outcome = match receipt_retries().lock() {
+                    Ok(mut guard) => finalize_receipt_attempt(
+                        &c,
+                        &mut guard,
+                        &batch_key,
+                        &parent_cid,
+                        &lead_agent,
+                        &task_ids,
+                        Instant::now(),
+                        Err(err),
+                    ),
+                    Err(_) => ReceiptDeliveryOutcome::RetryScheduled,
+                };
+                if outcome == ReceiptDeliveryOutcome::GaveUp {
+                    crate::events::emit_conversation_sync(&parent_cid);
+                }
             }
-            ReceiptDeliveryOutcome::GaveUp => {
-                crate::events::emit_conversation_sync(&parent_cid);
-            }
-            ReceiptDeliveryOutcome::RetryScheduled => {}
         }
     }
 }
@@ -1280,5 +1532,132 @@ mod tests {
         assert!(should_skip_cancelled_batch(&["cancelled"]));
         assert!(should_skip_cancelled_batch(&["completed", "cancelled"]));
         assert!(!should_skip_cancelled_batch(&["completed", "failed"]));
+    }
+
+    #[test]
+    fn async_receipt_startup_failure_retries_until_runtime_confirms() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("async-receipt.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        insert_task(&conn, "t1", "p1", "completed");
+        let task_ids = vec!["t1".to_owned()];
+        let mut retries = HashMap::new();
+        let t0 = Instant::now();
+
+        // Provider returned Ok({"status": "starting"}): still pending, not dispatched yet.
+        assert_eq!(
+            evaluate_inflight_receipt(Some("starting"), None, false),
+            InFlightReceiptState::Pending
+        );
+
+        // Background startup fails before runtime accepts turn -> StartupFailed triggers retry.
+        let failed = evaluate_inflight_receipt(Some("failed"), Some("turn/start failed"), false);
+        assert_eq!(
+            failed,
+            InFlightReceiptState::StartupFailed("turn/start failed".to_owned())
+        );
+        let InFlightReceiptState::StartupFailed(err) = failed else {
+            unreachable!();
+        };
+        let outcome = finalize_receipt_attempt(
+            &conn,
+            &mut retries,
+            "p1:msg-1",
+            "p1",
+            "codex",
+            &task_ids,
+            t0,
+            Err(err),
+        );
+        assert_eq!(outcome, ReceiptDeliveryOutcome::RetryScheduled);
+        let dispatched: i64 = conn
+            .query_row(
+                "SELECT receipt_dispatched FROM delegated_tasks WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatched, 0);
+
+        // Next attempt transitions to running -> confirmed and marked dispatched.
+        assert_eq!(
+            evaluate_inflight_receipt(Some("running"), None, false),
+            InFlightReceiptState::Confirmed
+        );
+        let confirmed = finalize_receipt_attempt(
+            &conn,
+            &mut retries,
+            "p1:msg-1",
+            "p1",
+            "codex",
+            &task_ids,
+            t0 + RECEIPT_RETRY_BACKOFF,
+            Ok(()),
+        );
+        assert_eq!(confirmed, ReceiptDeliveryOutcome::Dispatched);
+        let dispatched_after: i64 = conn
+            .query_row(
+                "SELECT receipt_dispatched FROM delegated_tasks WHERE id='t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dispatched_after, 1);
+    }
+
+    #[test]
+    fn cancel_during_native_startup_cancels_starting_codex_and_tracks_failed_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("cancel-starting.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        insert_task(&conn, "t1", "p1", "queued");
+
+        // Task is claimed and Codex session enters 'starting' with turn_id=NULL.
+        assert!(claim_queued_task(&conn, "t1").unwrap());
+        conn.execute(
+            "INSERT OR IGNORE INTO conversations(id, workspace_path) VALUES('w-t1', '/tmp')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_sessions(conversation_id,thread_id,model,runtime_version,provider,status,turn_id,error)
+             VALUES('w-t1','pending:1','gpt-5','','','starting',NULL,NULL)",
+            [],
+        )
+        .unwrap();
+
+        // Cancelling before turn_id exists must succeed and transition session to 'cancelled'
+        // so the background startup thread aborts before calling turn/start.
+        let codex = crate::codex::Runtime::default();
+        codex.cancel(&store, "w-t1").unwrap();
+        let session_status: String = conn
+            .query_row(
+                "SELECT status FROM codex_sessions WHERE conversation_id='w-t1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(session_status, "cancelled");
+
+        // If a provider cancel still returns Err while active, pending_cancels retains it until resolved.
+        let mut pending = HashMap::new();
+        assert!(!record_cancel_outcome(
+            &mut pending,
+            "t1",
+            "codex",
+            "w-t1",
+            Err("transient cancel failure".to_owned()),
+            true,
+        ));
+        assert!(pending.contains_key("t1"));
+        assert!(record_cancel_outcome(
+            &mut pending,
+            "t1",
+            "codex",
+            "w-t1",
+            Ok(()),
+            false,
+        ));
+        assert!(!pending.contains_key("t1"));
     }
 }

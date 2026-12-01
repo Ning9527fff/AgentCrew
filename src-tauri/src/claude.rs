@@ -373,7 +373,7 @@ impl Runtime {
 
         let initial_thread = existing_thread.unwrap_or_else(|| format!("pending:{turn_id}"));
 
-        {
+        let logical_cid = {
             let mut connection = store.connect()?;
             let logical_cid = logical_conversation(&connection, conversation);
             let tx = connection
@@ -381,13 +381,13 @@ impl Runtime {
                 .map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO claude_sessions(conversation_id,thread_id,turn_id,model,runtime_version,workspace_path,status,error)
-                 VALUES(?1,?2,?3,?4,?5,?6,'running',NULL)
+                 VALUES(?1,?2,?3,?4,?5,?6,'starting',NULL)
                  ON CONFLICT(conversation_id) DO UPDATE SET
                    turn_id=excluded.turn_id,
                    model=excluded.model,
                    runtime_version=excluded.runtime_version,
                    workspace_path=excluded.workspace_path,
-                   status='running',
+                   status='starting',
                    error=NULL",
                 params![
                     conversation,
@@ -406,7 +406,8 @@ impl Runtime {
             .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             crate::events::emit_conversation_sync(&logical_cid);
-        }
+            logical_cid
+        };
 
         let store_path = store.path.clone();
         let conv_owned = conversation.to_owned();
@@ -420,6 +421,21 @@ impl Runtime {
 
         std::thread::spawn(move || {
             let store = Store { path: store_path };
+            let still_starting = store
+                .connect()
+                .ok()
+                .and_then(|c| {
+                    c.query_row(
+                        "SELECT status='starting' FROM claude_sessions WHERE conversation_id=?1 AND turn_id=?2",
+                        params![conv_owned, turn_owned],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(false);
+            if !still_starting {
+                return;
+            }
             crate::git::begin_turn_snapshot(&conv_owned, "claude", &workspace);
             let mut cmd = command(&install.executable);
             cmd.current_dir(&workspace)
@@ -460,6 +476,27 @@ impl Runtime {
             if let Ok(mut map) = pids.lock() {
                 map.insert(conv_owned.clone(), pid);
             }
+            let transitioned_to_running = store
+                .connect()
+                .ok()
+                .and_then(|c| {
+                    c.execute(
+                        "UPDATE claude_sessions SET status='running' WHERE conversation_id=?1 AND turn_id=?2 AND status='starting'",
+                        params![conv_owned, turn_owned],
+                    )
+                    .ok()
+                })
+                .unwrap_or(0)
+                > 0;
+            if !transitioned_to_running {
+                if let Ok(mut map) = pids.lock() {
+                    map.remove(&conv_owned);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            crate::events::emit_conversation_sync(&logical_cid);
 
             let msg_item = format!("claude:msg:{turn_owned}");
             let mut emitted_text = String::new();
@@ -625,7 +662,7 @@ impl Runtime {
 
         Ok(json!({
             "turn_id": turn_id,
-            "status": "running"
+            "status": "starting"
         }))
     }
 

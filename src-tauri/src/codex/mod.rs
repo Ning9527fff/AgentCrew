@@ -403,8 +403,29 @@ impl Runtime {
     pub fn cancel(&self, store: &Store, conversation_id: &str) -> Reply {
         let _operation = self.operation.lock().map_err(|e| e.to_string())?;
         let s = session(store, conversation_id)?.ok_or("没有可取消的会话")?;
-        if !active(s["status"].as_str().unwrap_or("")) {
+        let status = s["status"].as_str().unwrap_or("");
+        if !active(status) {
             return Err("当前没有正在执行的任务".into());
+        }
+        if status == "starting" && s["turn_id"].is_null() {
+            let mut connection = store.connect()?;
+            let tx = connection.transaction().map_err(|e| e.to_string())?;
+            let changed = tx
+                .execute(
+                    "UPDATE codex_sessions SET status='cancelled', error=NULL WHERE conversation_id=?1 AND status='starting'",
+                    [conversation_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed > 0 {
+                tx.execute(
+                    "INSERT INTO codex_messages(conversation_id,item_id,role,text) VALUES(?1,?2,'task_end','cancelled')",
+                    params![conversation_id, uuid::Uuid::new_v4().to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            crate::events::emit_conversation_sync(conversation_id);
+            return Ok(json!({"cancelled": true}));
         }
         let thread = s["thread_id"].as_str().ok_or("会话 ID 无效")?;
         let turn = s["turn_id"].as_str().ok_or("任务尚未开始，请稍后取消")?;
