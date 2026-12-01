@@ -22,7 +22,7 @@ export default function LocalFileLink({ filePath, line, workspacePath, onOpenFil
   const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null);
 
   function close(restoreFocus = false) {
-    panel.current?.hidePopover();
+    if (panel.current?.matches(":popover-open")) panel.current.hidePopover();
     setMenu(null);
     if (restoreFocus) anchor.current?.focus();
   }
@@ -30,7 +30,7 @@ export default function LocalFileLink({ filePath, line, workspacePath, onOpenFil
   useLayoutEffect(() => {
     const element = panel.current;
     if (!menu || !element) return;
-    element.showPopover();
+    if (!element.matches(":popover-open")) element.showPopover();
     const bounds = element.getBoundingClientRect();
     element.style.left = `${Math.max(8, Math.min(menu.x, window.innerWidth - bounds.width - 8))}px`;
     element.style.top = `${Math.max(8, Math.min(menu.y, window.innerHeight - bounds.height - 8))}px`;
@@ -41,12 +41,25 @@ export default function LocalFileLink({ filePath, line, workspacePath, onOpenFil
     if (!menu) return;
     const dismiss = (event: Event) => {
       if (event.target instanceof Node && panel.current?.contains(event.target)) return;
-      panel.current?.hidePopover();
+      if (panel.current?.matches(":popover-open")) panel.current.hidePopover();
       setMenu(null);
     };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      if (panel.current?.matches(":popover-open")) panel.current.hidePopover();
+      setMenu(null);
+      anchor.current?.focus();
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", dismiss);
     window.addEventListener("resize", dismiss);
     document.addEventListener("scroll", dismiss, true);
     return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", dismiss);
       window.removeEventListener("resize", dismiss);
       document.removeEventListener("scroll", dismiss, true);
     };
@@ -80,7 +93,7 @@ export default function LocalFileLink({ filePath, line, workspacePath, onOpenFil
   }
 
   function menuKeys(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === "Escape") { event.preventDefault(); close(true); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(true); return; }
     const items = Array.from(panel.current?.querySelectorAll<HTMLButtonElement>("[role='menuitem']") ?? []);
     const index = items.indexOf(document.activeElement as HTMLButtonElement);
     const next = event.key === "ArrowDown" ? (index + 1) % items.length
@@ -123,7 +136,7 @@ export default function LocalFileLink({ filePath, line, workspacePath, onOpenFil
     {menu && createPortal(<div
       ref={panel}
       id={id}
-      popover="auto"
+      popover="manual"
       role="menu"
       aria-label="本地文件操作"
       className="file-link-menu"
