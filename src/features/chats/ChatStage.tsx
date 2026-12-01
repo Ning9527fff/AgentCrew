@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import Icon from "../../components/Icon";
 import Avatar from "../../components/Avatar";
 import Dialog from "../../components/Dialog";
-import MessageBody from "./MessageBody";
+import MessageBody, { primeAttachmentPreview } from "./MessageBody";
 import TaskResults from "./TaskResults";
 import TaskActivity from "./TaskActivity";
 import TurnDiffCard from "./TurnDiffCard";
@@ -562,6 +562,22 @@ export default function ChatStage(p: Props) {
     lastScrollHeightRef.current = el.scrollHeight;
   }, [scopeKey, hasMessages, feedSignature]);
   useEffect(() => {
+    const el = feed.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!nearBottom.current) return;
+      const targetTop = el.scrollHeight;
+      if (Math.abs(el.scrollTop - targetTop) > 0.5) {
+        programmaticScrollRef.current = true;
+        el.scrollTop = targetTop;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scopeKey]);
+  useEffect(() => {
     if (!group || composingBlocked) return;
     if (members.includes(recipient) && recipient !== agent) onAgent(recipient);
   }, [recipient, agent, members.join(","), composingBlocked]);
@@ -725,6 +741,9 @@ export default function ChatStage(p: Props) {
       if (draftReply) content = `> 回复 ${draftReply.author}：${draftReply.text.replace(/\n/g, " ").slice(0, 500)}\n\n${content}`;
       for (const file of draftFiles) {
         const saved = await invoke<SavedAttachment>("attachment_save", { name: file.name, mimeType: file.mimeType, data: file.dataBase64 });
+        if (saved.is_image && file.previewUrl) {
+          primeAttachmentPreview(saved.id, file.previewUrl);
+        }
         content += saved.is_image
           ? `\n\n![${saved.name}](ai-gent-attachment:${saved.id})`
           : `\n\n附件：${saved.name}（${formatAttachmentSize(saved.size)}）\n文件路径：${saved.path}`;

@@ -9,12 +9,13 @@ export type UserMessageBlock =
 export type UserInlineToken =
   | { type: "text"; value: string }
   | { type: "image"; command: "image_read" | "attachment_read"; id: string; alt: string }
+  | { type: "inline-image"; src: string; alt: string }
   | { type: "skill"; name: string; value: string }
   | { type: "mention"; value: string; self: boolean; title: string };
 
 const REPLY_PREFIX_RE = /^> (回复 [^\r\n]+)(?:\r?\n\r?\n|\r?\n|$)/;
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,})([^\r\n`]*)$/;
-const LOCAL_MEDIA_RE = /!\[([^\]]*)\]\((ai-gent-(?:image|attachment)):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/g;
+const LOCAL_MEDIA_RE = /!\[([^\]]*)\]\((?:(ai-gent-(?:image|attachment)):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=]+))\)/gi;
 const CLOSING_QUOTES: Record<string, string> = { "「": "」", "『": "』", "“": "”", "‘": "’", '"': '"', "'": "'" };
 
 interface LineSlice {
@@ -213,14 +214,23 @@ export function tokenizeUserText(
       pushPlainSegment(text.slice(lastIndex, match.index), offset + lastIndex);
     }
     const alt = match[1];
-    const kind = match[2];
-    const id = match[3];
-    tokens.push({
-      type: "image",
-      command: kind === "ai-gent-attachment" ? "attachment_read" : "image_read",
-      id,
-      alt: alt || (kind === "ai-gent-attachment" ? "图片附件" : "生成的图片"),
-    });
+    const kind = match[2]?.toLowerCase();
+    const id = match[3]?.toLowerCase();
+    const inlineDataUrl = match[4];
+    if (kind && id) {
+      tokens.push({
+        type: "image",
+        command: kind === "ai-gent-attachment" ? "attachment_read" : "image_read",
+        id,
+        alt: alt || (kind === "ai-gent-attachment" ? "图片附件" : "生成的图片"),
+      });
+    } else if (inlineDataUrl) {
+      tokens.push({
+        type: "inline-image",
+        src: inlineDataUrl,
+        alt: alt || "图片附件",
+      });
+    }
     lastIndex = match.index + match[0].length;
   }
 

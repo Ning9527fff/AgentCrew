@@ -93,19 +93,50 @@ function PreviewImage({ src, alt, ...props }: ComponentProps<"img">) {
   </button>{open && createPortal(<Dialog title="图片预览" onClose={() => setOpen(false)}><div className="image-preview"><img src={src} alt={alt} decoding="async" /></div></Dialog>, document.body)}</>;
 }
 
+const LOCAL_IMAGE_CACHE_LIMIT = 120;
+const localImageCache = new Map<string, string>();
+
+function setLocalImageCache(key: string, url: string) {
+  if (localImageCache.has(key)) localImageCache.delete(key);
+  localImageCache.set(key, url);
+  while (localImageCache.size > LOCAL_IMAGE_CACHE_LIMIT) {
+    const oldest = localImageCache.keys().next().value;
+    if (oldest === undefined) break;
+    localImageCache.delete(oldest);
+  }
+}
+
+export function primeAttachmentPreview(id: string, dataUrl: string) {
+  if (!id || !dataUrl) return;
+  setLocalImageCache(`attachment_read:${id}`, dataUrl);
+}
+
 function LocalImage({ id, alt, command = "image_read" }: { id: string; alt: string; command?: "image_read" | "attachment_read" }) {
-  const [image, setImage] = useState<{ id: string; url?: string; error?: string }>();
+  const cacheKey = `${command}:${id}`;
+  const cachedUrl = localImageCache.get(cacheKey);
+  const [image, setImage] = useState<{ key: string; url?: string; error?: string }>(() =>
+    cachedUrl ? { key: cacheKey, url: cachedUrl } : { key: cacheKey },
+  );
   useEffect(() => {
+    const hit = localImageCache.get(cacheKey);
+    if (hit) {
+      setImage(prev => (prev.key === cacheKey && prev.url === hit ? prev : { key: cacheKey, url: hit }));
+      return;
+    }
     let active = true;
     invoke<string>(command, { id }).then(
-      url => { if (active) setImage({ id, url }); },
-      () => { if (active) setImage({ id, error: "图片读取失败" }); },
+      url => {
+        setLocalImageCache(cacheKey, url);
+        if (active) setImage({ key: cacheKey, url });
+      },
+      () => { if (active) setImage({ key: cacheKey, error: "图片读取失败" }); },
     );
     return () => { active = false; };
-  }, [id, command]);
-  return image?.id === id && image.url
-    ? <PreviewImage src={image.url} alt={alt} />
-    : <span role="status">{image?.id === id && image.error ? image.error : "正在读取图片…"}</span>;
+  }, [cacheKey, id, command]);
+  const resolvedUrl = cachedUrl ?? (image.key === cacheKey ? image.url : undefined);
+  return resolvedUrl
+    ? <PreviewImage src={resolvedUrl} alt={alt} />
+    : <span role="status">{image.key === cacheKey && image.error ? image.error : "正在读取图片…"}</span>;
 }
 
 function LocalFileImage({
@@ -400,6 +431,9 @@ export default memo(function MessageBody({
                 }
                 if (token.type === "image") {
                   return <LocalImage key={tokenIndex} id={token.id} alt={token.alt} command={token.command} />;
+                }
+                if (token.type === "inline-image") {
+                  return <PreviewImage key={tokenIndex} src={token.src} alt={token.alt} />;
                 }
                 if (token.type === "skill") {
                   return (

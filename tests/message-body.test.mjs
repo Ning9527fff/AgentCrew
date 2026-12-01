@@ -6,7 +6,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true }, appType: "custom" });
 after(() => server.close());
-const { default: MessageBody } = await server.ssrLoadModule("/src/features/chats/MessageBody.tsx");
+const { default: MessageBody, primeAttachmentPreview } = await server.ssrLoadModule("/src/features/chats/MessageBody.tsx");
 const { default: ChatStage } = await server.ssrLoadModule("/src/features/chats/ChatStage.tsx");
 const render = text => renderToStaticMarkup(createElement(MessageBody, { text }));
 
@@ -200,4 +200,22 @@ test("renders user messages as plain text while preserving reply quotes, attachm
   assert.match(richHtml, /class="message-skill"[^>]*>\/review<\/span>/);
   assert.match(richHtml, /class="message-code-block"/);
   assert.match(richHtml, /正在读取图片/);
+});
+
+test("renders optimistic inline data-URL images in plainUser mode and hands off primed attachment previews without loading flash", () => {
+  const renderUser = text => renderToStaticMarkup(createElement(MessageBody, { text, plainUser: true }));
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const optimisticHtml = renderUser(`请查看以下图片：\n\n![shot.png](${png})`);
+  assert.match(optimisticHtml, /class="message-image-thumbnail"/);
+  assert.ok(optimisticHtml.includes(`src="${png}"`), optimisticHtml);
+  assert.doesNotMatch(optimisticHtml, /!\[shot\.png\]/);
+
+  const unsafeHtml = renderUser("![bad](data:image/svg+xml;base64,PHN2Zz4=)");
+  assert.doesNotMatch(unsafeHtml, /<img/);
+
+  const primedId = "00000000-0000-4000-8000-0000000000aa";
+  primeAttachmentPreview(primedId, png);
+  const handoffHtml = renderUser(`请查看以下图片：\n\n![shot.png](ai-gent-attachment:${primedId})`);
+  assert.ok(handoffHtml.includes(`src="${png}"`), handoffHtml);
+  assert.doesNotMatch(handoffHtml, /正在读取图片/);
 });
