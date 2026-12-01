@@ -370,6 +370,21 @@ button { -webkit-tap-highlight-color: transparent; }
 .message-dispatch-badge { color: #4338ca; font-weight: 650; }
 .message-dispatch-return { color: #64748b; background: #eef2ff; padding: 1px 6px; border-radius: 4px; }
 .message-dispatch-body { font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; color: #1e293b; }
+.message-file-citation-list { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.message-file-citation-card { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 10px; background: #f8fafc; transition: border-color 140ms, background 140ms; }
+.message-file-citation-card:hover { border-color: #cbd5e1; background: #f1f5f9; }
+.message-file-citation-pending { color: #64748b; font-size: 13px; }
+.message-file-citation-icon { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; background: #eef2ff; color: #4338ca; }
+.message-file-citation-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.message-file-citation-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.message-file-citation-head .message-file-link { font-weight: 600; font-size: 13.5px; color: #0f172a; text-decoration: none; overflow-wrap: anywhere; }
+.message-file-citation-head .message-file-link:hover { color: var(--accent); text-decoration: underline; }
+.message-file-citation-badge { flex-shrink: 0; padding: 1px 6px; border-radius: 999px; background: #e0e7ff; color: #3730a3; font-size: 11px; font-weight: 600; line-height: 1.5; }
+.message-file-citation-badge.is-subtle { background: #e2e8f0; color: #475569; font-weight: 500; }
+.message-file-citation-path { font-size: 12px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.message-file-citation-actions { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; }
+.message-file-citation-action { display: inline-flex; align-items: center; gap: 4px; padding: 5px 9px; border: 1px solid #cbd5e1; border-radius: 7px; background: #ffffff; color: #334155; font-size: 12px; line-height: 1; cursor: pointer; transition: border-color 140ms, background 140ms, color 140ms; }
+.message-file-citation-action:hover { border-color: #94a3b8; background: #f8fafc; color: #0f172a; }
 .message-body blockquote { border-left: 2px solid #94a3b8; margin: 0 0 8px; padding: 4px 10px; color: #475569; font-size: 14px; background: #f1f5f9; }
 .system-message { display: flex; gap: 12px; align-items: center; justify-content: center; font-size: 13px; color: #64748b; width: 100%; max-width: 600px; margin: 10px auto 22px; }
 .system-message > span { height: 1px; background: #e2e8f0; max-width: 85px; flex: 1; }

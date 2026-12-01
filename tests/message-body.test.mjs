@@ -8,6 +8,7 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false }
 after(() => server.close());
 const { default: MessageBody, primeAttachmentPreview } = await server.ssrLoadModule("/src/features/chats/MessageBody.tsx");
 const { default: ChatStage } = await server.ssrLoadModule("/src/features/chats/ChatStage.tsx");
+const { formatReplyPreview } = await server.ssrLoadModule("/src/features/chats/replyPreview.ts");
 const render = text => renderToStaticMarkup(createElement(MessageBody, { text }));
 
 test("displays generated PNG data while rejecting other data URLs", () => {
@@ -218,4 +219,41 @@ test("renders optimistic inline data-URL images in plainUser mode and hands off 
   const handoffHtml = renderUser(`请查看以下图片：\n\n![shot.png](ai-gent-attachment:${primedId})`);
   assert.ok(handoffHtml.includes(`src="${png}"`), handoffHtml);
   assert.doesNotMatch(handoffHtml, /正在读取图片/);
+});
+
+test("renders standalone :codex-file-citation directives as artifact cards and inline citations as LocalFileLink", () => {
+  const path = "/Users/nangua/Desktop/李妍/outputs/20261201_工序单价管理/服装工序单价管理_第四版.xlsx";
+  const standalone = [
+    "已生成新版，原文件未改动。",
+    "",
+    `:codex-file-citation{path="${path}" artifact_kind="workbook" purpose="output"}`,
+    "",
+    "- 工序单价总库：已导入",
+  ].join("\n");
+  const cardHtml = render(standalone);
+  assert.match(cardHtml, /class="message-file-citation-list"/);
+  assert.match(cardHtml, /class="message-file-citation-card"/);
+  assert.match(cardHtml, /服装工序单价管理_第四版\.xlsx/);
+  assert.match(cardHtml, />表格</);
+  assert.match(cardHtml, />输出产物</);
+  assert.match(cardHtml, /class="message-file-link"/);
+  assert.doesNotMatch(cardHtml, /:codex-file-citation/);
+  assert.doesNotMatch(cardHtml, /<p><div class="message-file-citation/);
+
+  const inlineHtml = render(`已生成 :codex-file-citation{path="${path}" artifact_kind="workbook" purpose="output"}，请查收。`);
+  assert.match(inlineHtml, /<p>已生成 <a[^>]+class="message-file-link"[^>]*>服装工序单价管理_第四版\.xlsx<\/a>，请查收。<\/p>/);
+  assert.doesNotMatch(inlineHtml, /class="message-file-citation-card"/);
+  assert.doesNotMatch(inlineHtml, /:codex-file-citation/);
+
+  const streamingHtml = render(`已生成：\n\n:codex-file-citation{path="${path}" artifact_kind="work`);
+  assert.match(streamingHtml, /message-file-citation-pending/);
+  assert.doesNotMatch(streamingHtml, /:codex-file-citation/);
+
+  const fencedHtml = render(`\`\`\`markdown\n:codex-file-citation{path="${path}"}\n\`\`\``);
+  assert.match(fencedHtml, /:codex-file-citation/);
+  assert.doesNotMatch(fencedHtml, /message-file-citation-card/);
+
+  const preview = formatReplyPreview(standalone);
+  assert.ok(preview.includes("[文件: 服装工序单价管理_第四版.xlsx]"), preview);
+  assert.doesNotMatch(preview, /:codex-file-citation/);
 });

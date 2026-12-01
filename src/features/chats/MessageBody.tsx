@@ -11,6 +11,13 @@ import Icon from "../../components/Icon";
 import { desktop, useAgents } from "./api";
 import { serializeMarkdownSelection, useCopyToClipboard } from "./clipboard";
 import { highlightCode, highlightCodeSync } from "./code-highlight";
+import {
+  citationFileName,
+  citationParentSummary,
+  formatArtifactKindLabel,
+  formatPurposeLabel,
+  remarkCodexFileCitations,
+} from "./codex-file-citation";
 import { remarkMentions, remarkSkills } from "./mention-markdown";
 import { parseUserMessage, tokenizeUserText } from "./user-message";
 
@@ -235,6 +242,90 @@ function DispatchCards({ raw }: { raw: string }) {
   })}</div>;
 }
 
+function CodexFileCitationCard({
+  filePath,
+  artifactKind,
+  purpose,
+  label,
+  line,
+  workspacePath,
+  onOpenFile,
+  onNotify,
+}: {
+  filePath: string;
+  artifactKind?: string;
+  purpose?: string;
+  label?: string;
+  line?: number;
+  workspacePath?: string;
+  onOpenFile?: (path: string, line?: number) => void;
+  onNotify?: (message: string) => void;
+}) {
+  const displayName = label || citationFileName(filePath);
+  const parentSummary = citationParentSummary(filePath);
+  const kindLabel = formatArtifactKindLabel(artifactKind);
+  const purposeLabel = formatPurposeLabel(purpose);
+
+  async function runFileAction(action: "open" | "reveal") {
+    try {
+      if (!desktop) throw new Error("请在桌面版中操作本地文件。");
+      await invoke<string>("local_file_action", {
+        filePath,
+        workspacePath: workspacePath ?? null,
+        action,
+      });
+      onNotify?.(action === "reveal" ? "已打开文件所在位置" : "已用默认应用打开");
+    } catch (error) {
+      onNotify?.(String(error).replace(/^Error:\s*/, ""));
+    }
+  }
+
+  return (
+    <div className="message-file-citation-card" title={filePath}>
+      <span className="message-file-citation-icon" aria-hidden="true">
+        <Icon name="file" size={16} />
+      </span>
+      <div className="message-file-citation-info">
+        <div className="message-file-citation-head">
+          <LocalFileLink
+            href={filePath}
+            filePath={filePath}
+            line={line}
+            workspacePath={workspacePath}
+            onOpenFile={onOpenFile}
+            onNotify={onNotify}
+          >
+            {displayName}
+          </LocalFileLink>
+          {kindLabel && <span className="message-file-citation-badge">{kindLabel}</span>}
+          {purposeLabel && <span className="message-file-citation-badge is-subtle">{purposeLabel}</span>}
+        </div>
+        {parentSummary && <div className="message-file-citation-path">{parentSummary}</div>}
+      </div>
+      <div className="message-file-citation-actions">
+        <button
+          type="button"
+          className="message-file-citation-action"
+          title="用默认应用打开"
+          onClick={() => void runFileAction("open")}
+        >
+          <Icon name="external" size={13} />
+          <span>打开</span>
+        </button>
+        <button
+          type="button"
+          className="message-file-citation-action"
+          title="打开文件所在位置"
+          onClick={() => void runFileAction("reveal")}
+        >
+          <Icon name="folder" size={13} />
+          <span>定位</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function extractPlainText(node: unknown): string {
   if (typeof node === "string") return node;
   if (Array.isArray(node)) return node.map(extractPlainText).join("");
@@ -337,6 +428,54 @@ export default memo(function MessageBody({
   }, []);
   const components = useMemo<NonNullable<ComponentProps<typeof Markdown>["components"]>>(
     () => ({
+      div: ({ node: _node, children, ...props }) => {
+        const data = props as Record<string, unknown>;
+        const citationMode = data["data-codex-file-citation"];
+        if (citationMode === "pending-card") {
+          return <div className="message-file-citation-card message-file-citation-pending">正在整理文件引用…</div>;
+        }
+        if (citationMode === "card" && typeof data["data-path"] === "string") {
+          const lineRaw = typeof data["data-line"] === "string" ? Number(data["data-line"]) : undefined;
+          return (
+            <CodexFileCitationCard
+              filePath={data["data-path"]}
+              artifactKind={typeof data["data-artifact-kind"] === "string" ? data["data-artifact-kind"] : undefined}
+              purpose={typeof data["data-purpose"] === "string" ? data["data-purpose"] : undefined}
+              label={typeof data["data-label"] === "string" ? data["data-label"] : undefined}
+              line={lineRaw && Number.isFinite(lineRaw) ? lineRaw : undefined}
+              workspacePath={workspacePath}
+              onOpenFile={onOpenFile}
+              onNotify={onNotify}
+            />
+          );
+        }
+        return <div {...props}>{children}</div>;
+      },
+      span: ({ node: _node, children, ...props }) => {
+        const data = props as Record<string, unknown>;
+        const citationMode = data["data-codex-file-citation"];
+        if (citationMode === "pending-inline") {
+          return <span className="message-file-citation-pending">正在整理文件引用…</span>;
+        }
+        if (citationMode === "inline" && typeof data["data-path"] === "string") {
+          const filePath = data["data-path"];
+          const label = typeof data["data-label"] === "string" ? data["data-label"] : undefined;
+          const lineRaw = typeof data["data-line"] === "string" ? Number(data["data-line"]) : undefined;
+          return (
+            <LocalFileLink
+              href={filePath}
+              filePath={filePath}
+              line={lineRaw && Number.isFinite(lineRaw) ? lineRaw : undefined}
+              workspacePath={workspacePath}
+              onOpenFile={onOpenFile}
+              onNotify={onNotify}
+            >
+              {label || citationFileName(filePath)}
+            </LocalFileLink>
+          );
+        }
+        return <span {...props}>{children}</span>;
+      },
       table: ({ children }) => <div className="message-table" role="region" aria-label="消息表格" tabIndex={0}><table>{children}</table></div>,
       pre: ({ node: _node, children, ...props }) => {
         const child = Children.toArray(children)[0];
@@ -463,7 +602,7 @@ export default memo(function MessageBody({
       </div>
     );
   }
-  return <div className="message-body" onCopy={handleCopy}><Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkCjkFriendly, [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }], [remarkSkills, { source: text }], [remarkMentions, { agents: mentionAgents, source: text }]]} urlTransform={(url, key) => {
+  return <div className="message-body" onCopy={handleCopy}><Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkCjkFriendly, [remarkCjkFriendlyGfmStrikethrough, { singleTilde: false }], remarkCodexFileCitations, [remarkSkills, { source: text }], [remarkMentions, { agents: mentionAgents, source: text }]]} urlTransform={(url, key) => {
     if (key === "src" && (
       localImage.test(url)
       || localAttachment.test(url)

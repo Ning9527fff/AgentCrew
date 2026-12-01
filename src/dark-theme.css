@@ -890,6 +890,43 @@
 :root[data-theme="dark"] .message-dispatch-body {
   color: #e2e8f0;
 }
+:root[data-theme="dark"] .message-file-citation-card {
+  background: #0f172a;
+  border-color: #334155;
+}
+:root[data-theme="dark"] .message-file-citation-card:hover {
+  background: #162033;
+  border-color: #475569;
+}
+:root[data-theme="dark"] .message-file-citation-pending,
+:root[data-theme="dark"] .message-file-citation-path {
+  color: #94a3b8;
+}
+:root[data-theme="dark"] .message-file-citation-icon {
+  background: #1e1b4b;
+  color: #a5b4fc;
+}
+:root[data-theme="dark"] .message-file-citation-head .message-file-link {
+  color: #f1f5f9;
+}
+:root[data-theme="dark"] .message-file-citation-badge {
+  background: #1e1b4b;
+  color: #a5b4fc;
+}
+:root[data-theme="dark"] .message-file-citation-badge.is-subtle {
+  background: #1e293b;
+  color: #cbd5e1;
+}
+:root[data-theme="dark"] .message-file-citation-action {
+  background: #1e293b;
+  border-color: #334155;
+  color: #cbd5e1;
+}
+:root[data-theme="dark"] .message-file-citation-action:hover {
+  background: #334155;
+  border-color: #475569;
+  color: #f8fafc;
+}
 :root[data-theme="dark"] .system-message > span {
   background: #1f2937;
 }

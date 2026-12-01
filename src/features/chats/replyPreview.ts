@@ -1,10 +1,12 @@
+import { stripCodexFileCitationsForPreview } from "./codex-file-citation";
+
 /**
  * Convert raw Markdown message text into clean single-line plain text
  * suitable for the compact reply-quote preview banner above the composer.
  */
 export function formatReplyPreview(markdown: string, maxLength = 140): string {
   if (!markdown) return "";
-  let text = markdown
+  let text = stripCodexFileCitationsForPreview(markdown)
     // Replace fenced code blocks with a concise placeholder
     .replace(/```[\s\S]*?```/g, " [代码块] ")
     // Images: ![alt](url) -> alt or [图片]
