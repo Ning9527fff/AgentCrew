@@ -208,6 +208,53 @@ pub fn finish_turn_snapshot(
     }
 }
 
+pub fn peek_live_turn_diff(
+    conversation_id: &str,
+    agent: &str,
+    workspace_path: Option<&str>,
+) -> Option<TurnDiffSummary> {
+    let baseline = turn_baselines().lock().ok().and_then(|map| {
+        if let Some(found) = map.get(&(conversation_id.to_owned(), agent.to_owned())) {
+            return Some(found.clone());
+        }
+        let ws = workspace_path?.trim();
+        if ws.is_empty() {
+            return None;
+        }
+        let target_root = resolve_repo_root(ws).ok()?;
+        map.iter()
+            .find(|((_, a), (root, _))| a == agent && root == &target_root)
+            .map(|(_, val)| val.clone())
+    })?;
+    let (repo_root, before_tree) = baseline;
+    let after_tree = capture_worktree_tree(&repo_root).ok()?;
+    if before_tree == after_tree {
+        return None;
+    }
+    let summary = compute_turn_diff_summary(&repo_root, &before_tree, &after_tree).ok()?;
+    if summary.files.is_empty() {
+        return None;
+    }
+    Some(summary)
+}
+
+#[tauri::command]
+pub async fn git_live_turn_diff(
+    conversation_id: String,
+    agent: String,
+    workspace_path: Option<String>,
+) -> Result<Option<TurnDiffSummary>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(peek_live_turn_diff(
+            &conversation_id,
+            &agent,
+            workspace_path.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("查询实时变更失败：{e}"))?
+}
+
 fn validate_tree_hash(hash: &str) -> Result<&str, String> {
     let trimmed = hash.trim();
     if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -493,6 +540,47 @@ mod turn_diff_tests {
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "line1\nline2\n");
         assert!(!dir.join("b.txt").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peek_live_turn_diff_reads_changes_without_consuming_baseline() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentcrew-live-diff-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(root, &["config", "user.name", "Test"]).unwrap();
+        fs::write(dir.join("index.html"), "<h1>v1</h1>\n").unwrap();
+        run_git(root, &["add", "index.html"]).unwrap();
+        run_git(root, &["commit", "-m", "init"]).unwrap();
+
+        let cid = format!("live-test-{}", uuid::Uuid::new_v4());
+        begin_turn_snapshot(&cid, "codex", root);
+
+        // No edits yet -> None
+        assert!(peek_live_turn_diff(&cid, "codex", Some(root)).is_none());
+
+        // Edit via filesystem (like a shell command) -> live summary returned
+        fs::write(dir.join("index.html"), "<h1>v2</h1>\n<p>hello</p>\n").unwrap();
+        let first = peek_live_turn_diff(&cid, "codex", Some(root)).unwrap();
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].path, "index.html");
+        assert_eq!(first.total_additions, 2);
+        assert_eq!(first.total_deletions, 1);
+
+        // Baseline must still be preserved for subsequent peeks and final finish
+        fs::write(dir.join("extra.css"), "body { color: red; }\n").unwrap();
+        let second = peek_live_turn_diff("logical-alias", "codex", Some(root)).unwrap();
+        assert_eq!(second.files.len(), 2);
+
+        if let Ok(mut map) = turn_baselines().lock() {
+            map.remove(&(cid, "codex".to_owned()));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

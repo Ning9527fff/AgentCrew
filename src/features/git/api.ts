@@ -145,7 +145,20 @@ export interface TurnDiffSummary {
   total_deletions: number;
   /** True when derived from Git tree snapshots (supports exact turn diff & revert). */
   from_git?: boolean;
+  /** True while the turn is still running (live in-progress summary; hides revert). */
+  live?: boolean;
 }
+
+export const gitLiveTurnDiff = (
+  conversationId: string,
+  agent: string,
+  workspacePath?: string,
+) =>
+  invoke<TurnDiffSummary | null>("git_live_turn_diff", {
+    conversationId,
+    agent,
+    workspacePath: workspacePath || null,
+  });
 
 export const gitOpenUrl = (url: string) =>
   invoke<void>("git_open_url", { url });

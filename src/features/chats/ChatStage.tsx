@@ -28,7 +28,7 @@ import { useCopyToClipboard } from "./clipboard";
 import { deriveSessionTitle } from "./sessionTitle";
 import { clearSessionOverrides } from "./modelDefaults";
 import { agents, agentName, providerKind, mentionName, useAgents, clock, desktop, running, statusLabels, taskLabels, compactContext, forkConversation, type Group, type GroupSession, type PrivateSession, type ProjectSession, type Message, type Probe, type QueuedMessage, type Scope, type Snapshot } from "./api";
-import { gitOverview } from "../git/api";
+import { gitLiveTurnDiff, gitOverview, type TurnDiffSummary } from "../git/api";
 import type { Project } from "../projects/api";
 import {
   getWikiBinding,
@@ -478,9 +478,103 @@ export default function ChatStage(p: Props) {
     () => optimistic.filter(item => item.scopeKey === scopeKey && userMessageCount <= item.baselineCount),
     [optimistic, scopeKey, userMessageCount],
   );
-  const visibleMessages = useMemo(
+  const [liveTurnDiffs, setLiveTurnDiffs] = useState<Record<string, TurnDiffSummary>>({});
+  const baseVisibleMessages = useMemo(
     () => replyBlocks({ ...snapshot, messages: [...snapshot.messages, ...pendingMessages] }, agent),
     [snapshot, pendingMessages, agent],
+  );
+  const activeTurnTargets = useMemo(
+    () =>
+      baseVisibleMessages
+        .filter(m => m.role === "assistant" && m.active)
+        .map(m => ({ id: m.id, agent: m.agent ?? agent, activityCount: m.activity.length })),
+    [baseVisibleMessages, agent],
+  );
+  const activeTurnSig = activeTurnTargets
+    .map(t => `${t.id}:${t.agent}:${t.activityCount}`)
+    .join("|");
+  const liveDiffConversationId = snapshot.conversation_id ?? "";
+  const liveDiffWorkspacePath = project?.primary_root ?? snapshot.session?.workspace_path ?? "";
+
+  useEffect(() => {
+    setLiveTurnDiffs({});
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (!desktop || activeTurnTargets.length === 0) {
+      setLiveTurnDiffs(prev => (Object.keys(prev).length > 0 ? {} : prev));
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const entries = await Promise.all(
+          activeTurnTargets.map(async target => {
+            try {
+              const summary = await gitLiveTurnDiff(
+                liveDiffConversationId,
+                target.agent,
+                liveDiffWorkspacePath || undefined,
+              );
+              return [
+                target.id,
+                summary && summary.files.length > 0
+                  ? { ...summary, from_git: true, live: true }
+                  : null,
+              ] as const;
+            } catch {
+              return [target.id, null] as const;
+            }
+          }),
+        );
+        if (cancelled) return;
+        setLiveTurnDiffs(prev => {
+          let changed = false;
+          const next: Record<string, TurnDiffSummary> = {};
+          for (const [id, summary] of entries) {
+            if (!summary) continue;
+            next[id] = summary;
+            const old = prev[id];
+            if (
+              !old ||
+              old.after_tree !== summary.after_tree ||
+              old.files.length !== summary.files.length ||
+              old.total_additions !== summary.total_additions ||
+              old.total_deletions !== summary.total_deletions
+            ) {
+              changed = true;
+            }
+          }
+          if (!changed && Object.keys(prev).length === Object.keys(next).length) {
+            return prev;
+          }
+          return next;
+        });
+      } finally {
+        inFlight = false;
+      }
+    };
+    const debounce = window.setTimeout(() => void poll(), 350);
+    const interval = window.setInterval(() => void poll(), 3500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounce);
+      window.clearInterval(interval);
+    };
+  }, [activeTurnSig, liveDiffConversationId, liveDiffWorkspacePath]);
+
+  const visibleMessages = useMemo(
+    () =>
+      baseVisibleMessages.map(m => {
+        if (m.role !== "assistant" || !m.active) return m;
+        const liveGit = liveTurnDiffs[m.id];
+        if (!liveGit) return m;
+        return { ...m, turnDiff: liveGit };
+      }),
+    [baseVisibleMessages, liveTurnDiffs],
   );
   const timelineTurns = useMemo(
     () => buildTimelineTurns(visibleMessages, {
@@ -494,8 +588,9 @@ export default function ChatStage(p: Props) {
     const withDiff = visibleMessages.filter(m => m.role === "assistant" && m.turnDiff);
     return withDiff.map((m, idx) => ({
       id: m.id,
-      label:
-        idx === withDiff.length - 1
+      label: m.turnDiff!.live
+        ? `进行中 (${m.turnDiff!.files.length} 个文件)`
+        : idx === withDiff.length - 1
           ? `最新一轮 (${m.turnDiff!.files.length} 个文件)`
           : `第 ${idx + 1} 轮 (${m.turnDiff!.files.length} 个文件)`,
       summary: m.turnDiff!,

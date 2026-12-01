@@ -184,9 +184,10 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       }
     }
 
-    // Fallback: if no Git turn_diff was captured (e.g. historical turns or non-Git workspace),
-    // synthesize changed files from parsed file_change tool items in this turn's activity.
-    if (!block.turnDiff && !block.active && block.activity.length > 0) {
+    // Fallback: if no Git turn_diff was captured yet (e.g. while turn is still running,
+    // historical turns, or non-Git workspace), synthesize changed files from parsed
+    // file_change tool items in this turn's activity.
+    if (!block.turnDiff && block.activity.length > 0) {
       const byPath = new Map<string, TurnDiffFile>();
       for (const msg of block.activity) {
         if (msg.role !== "tool") continue;
@@ -241,6 +242,7 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
           total_additions: files.reduce((s, f) => s + f.additions, 0),
           total_deletions: files.reduce((s, f) => s + f.deletions, 0),
           from_git: false,
+          live: block.active || undefined,
         };
       }
     }

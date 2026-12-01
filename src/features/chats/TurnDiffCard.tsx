@@ -37,9 +37,10 @@ export default function TurnDiffCard({
   if (count === 0) return null;
 
   const isSingle = count === 1;
+  const isLive = Boolean(summary.live);
   const singleFile = isSingle ? summary.files[0] : null;
   const singleParts = singleFile ? splitPath(singleFile.path) : null;
-  const canRevert = desktop && Boolean(summary.from_git && summary.repo_root && summary.before_tree);
+  const canRevert = !isLive && desktop && Boolean(summary.from_git && summary.repo_root && summary.before_tree);
 
   async function handleRevert() {
     if (!canRevert || reverting) return;
@@ -62,7 +63,7 @@ export default function TurnDiffCard({
   }
 
   return (
-    <div className={`turn-diff-card ${active ? "is-active" : ""}`}>
+    <div className={`turn-diff-card ${active ? "is-active" : ""} ${isLive ? "is-live" : ""}`}>
       <div className="turn-diff-header">
         <button
           type="button"
@@ -89,6 +90,12 @@ export default function TurnDiffCard({
           <span className="turn-diff-title-group">
             <span className="turn-diff-title">
               {isSingle && singleParts ? `已编辑 ${singleParts.name}` : `已编辑 ${count} 个文件`}
+              {isLive && (
+                <span className="turn-diff-live-tag">
+                  <span className="turn-diff-live-dot" aria-hidden="true" />
+                  进行中
+                </span>
+              )}
               {!isSingle && (
                 <span className="turn-diff-chevron" aria-hidden="true">
                   <Icon name={expanded ? "down" : "right"} size={13} />
