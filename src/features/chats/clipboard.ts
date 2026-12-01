@@ -94,15 +94,7 @@ export function useCopyToClipboard(options?: {
   return { copied, copy };
 }
 
-function serializeChildren(node: Node, listDepth = 0): string {
-  let out = "";
-  node.childNodes.forEach(child => {
-    out += serializeNode(child, listDepth);
-  });
-  return out;
-}
-
-function serializeNode(node: Node, listDepth = 0): string {
+function serializePlainNode(node: Node, listDepth = 0): string {
   if (node.nodeType === Node.TEXT_NODE) {
     return node.textContent ?? "";
   }
@@ -113,104 +105,66 @@ function serializeNode(node: Node, listDepth = 0): string {
 
   const tag = el.tagName.toLowerCase();
   if (tag === "br") return "\n";
-  if (tag === "hr") return "\n---\n\n";
+  if (tag === "hr") return "\n";
 
   if (tag === "pre") {
     const codeEl = el.querySelector("code");
-    const className = codeEl?.className ?? "";
-    const langMatch = className.match(/\blanguage-([a-z0-9_+-]+)\b/i);
-    const lang = langMatch?.[1] ?? "";
     const raw = (codeEl?.textContent ?? el.textContent ?? "").replace(/\n$/, "");
-    return `\n\`\`\`${lang}\n${raw}\n\`\`\`\n\n`;
+    return raw ? `\n${raw}\n\n` : "";
   }
 
   if (tag === "code") {
-    const text = el.textContent ?? "";
-    if (!text) return "";
-    const ticks = text.includes("`") ? "``" : "`";
-    return `${ticks}${text}${ticks}`;
+    return el.textContent ?? "";
   }
 
-  if (tag === "strong" || tag === "b") {
-    const inner = serializeChildren(el, listDepth);
-    return inner ? `**${inner}**` : "";
-  }
-  if (tag === "em" || tag === "i") {
-    const inner = serializeChildren(el, listDepth);
-    return inner ? `*${inner}*` : "";
-  }
-  if (tag === "del" || tag === "s") {
-    const inner = serializeChildren(el, listDepth);
-    return inner ? `~~${inner}~~` : "";
-  }
-  if (tag === "a") {
-    const inner = serializeChildren(el, listDepth).trim();
-    const href = el.getAttribute("href");
-    if (!href) return inner;
-    return inner && inner !== href ? `[${inner}](${href})` : href;
-  }
-
-  if (/^h[1-6]$/.test(tag)) {
-    const level = Number(tag[1]);
-    const inner = serializeChildren(el, listDepth).trim();
-    return inner ? `${"#".repeat(level)} ${inner}\n\n` : "";
-  }
-
-  if (tag === "blockquote") {
-    const inner = serializeChildren(el, listDepth).trim();
-    if (!inner) return "";
-    return `${inner.split("\n").map(line => `> ${line}`).join("\n")}\n\n`;
+  if (/^h[1-6]$/.test(tag) || tag === "p" || tag === "blockquote") {
+    const inner = serializePlainChildren(el, listDepth).trim();
+    return inner ? `${inner}\n\n` : "";
   }
 
   if (tag === "ul" || tag === "ol") {
-    const ordered = tag === "ol";
     const lines: string[] = [];
-    let index = 1;
     el.childNodes.forEach(child => {
       if (child.nodeType !== Node.ELEMENT_NODE) return;
       const item = child as HTMLElement;
       if (item.tagName.toLowerCase() !== "li") return;
-      const indent = "  ".repeat(listDepth);
-      const prefix = ordered ? `${index++}. ` : "- ";
-      const content = serializeChildren(item, listDepth + 1).trim();
+      const content = serializePlainChildren(item, listDepth + 1).trim();
       if (content) {
-        const indented = content.replace(/\n/g, `\n${indent}  `);
-        lines.push(`${indent}${prefix}${indented}`);
+        const indent = "  ".repeat(listDepth);
+        lines.push(`${indent}${content}`);
       }
     });
     return lines.length ? `${lines.join("\n")}\n\n` : "";
   }
 
   if (tag === "table") {
-    const rows: string[][] = [];
+    const rows: string[] = [];
     el.querySelectorAll("tr").forEach(tr => {
       const cells: string[] = [];
       tr.querySelectorAll("th, td").forEach(cell => {
-        cells.push(serializeChildren(cell, listDepth).trim().replace(/\|/g, "\\|").replace(/\n+/g, " "));
+        cells.push(serializePlainChildren(cell, listDepth).trim().replace(/\n+/g, " "));
       });
-      if (cells.length) rows.push(cells);
+      if (cells.length) rows.push(cells.join("\t"));
     });
-    if (!rows.length) return "";
-    const [head, ...body] = rows;
-    const headerLine = `| ${head.join(" | ")} |`;
-    const sepLine = `| ${head.map(() => "---").join(" | ")} |`;
-    const bodyLines = body.map(row => `| ${row.join(" | ")} |`);
-    return `${[headerLine, sepLine, ...bodyLines].join("\n")}\n\n`;
+    return rows.length ? `${rows.join("\n")}\n\n` : "";
   }
 
-  if (tag === "p") {
-    const inner = serializeChildren(el, listDepth).trim();
-    return inner ? `${inner}\n\n` : "";
-  }
+  return serializePlainChildren(el, listDepth);
+}
 
-  return serializeChildren(el, listDepth);
+function serializePlainChildren(node: Node, listDepth = 0): string {
+  let out = "";
+  node.childNodes.forEach(child => {
+    out += serializePlainNode(child, listDepth);
+  });
+  return out;
 }
 
 /**
- * Serialize a user text selection inside a rendered markdown container into clean Markdown,
- * skipping UI chrome marked with data-copy-ignore="true".
- * Returns null if the selection is plain inline text or inside a single code block so the browser
- * handles normal plain-text copying natively.
+ * Serialize a user text selection inside a rendered markdown container into clean plain text
+ * ONLY when the selection spans UI chrome marked with data-copy-ignore="true" (such as code
+ * block headers/copy buttons). Otherwise returns null so the browser handles normal native
+ * plain-text copying without injecting Markdown syntax markers like `**` or fenced backticks.
  */
 export function serializeMarkdownSelection(container: HTMLElement): string | null {
   const selection = window.getSelection();
@@ -233,15 +187,10 @@ export function serializeMarkdownSelection(container: HTMLElement): string | nul
 
   // Strip UI chrome (like code block headers/copy buttons) from the cloned selection.
   const ignored = wrapper.querySelectorAll("[data-copy-ignore='true']");
-  const hasIgnoredChrome = ignored.length > 0;
+  if (ignored.length === 0) return null;
   ignored.forEach(node => node.remove());
 
-  const hasRichStructure = Boolean(
-    wrapper.querySelector("pre, blockquote, ul, ol, h1, h2, h3, h4, h5, h6, table, code, strong, em, del, hr"),
-  );
-  if (!hasRichStructure && !hasIgnoredChrome) return null;
-
-  const serialized = serializeChildren(wrapper)
+  const serialized = serializePlainChildren(wrapper)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return serialized || null;
