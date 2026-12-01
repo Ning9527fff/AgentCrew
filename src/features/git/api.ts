@@ -177,6 +177,19 @@ export const workspaceReadFile = (workspacePath: string | undefined, filePath: s
     filePath,
   });
 
+export type LocalFileActionType = "resolve" | "reveal" | "open" | "open_in_browser";
+
+export const localFileAction = (
+  filePath: string,
+  workspacePath: string | undefined,
+  action: LocalFileActionType,
+) =>
+  invoke<string>("local_file_action", {
+    filePath,
+    workspacePath: workspacePath || null,
+    action,
+  });
+
 export const gitTurnRevert = (
   path: string,
   beforeTree: string,

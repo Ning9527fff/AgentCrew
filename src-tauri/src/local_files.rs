@@ -12,6 +12,16 @@ pub enum FileAction {
     Resolve,
     Reveal,
     Open,
+    OpenInBrowser,
+}
+
+fn is_html_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+            .unwrap_or(false)
 }
 
 fn percent_decode(input: &str) -> String {
@@ -160,6 +170,9 @@ pub async fn local_file_action(
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let path = resolve_path(&file_path, workspace_path.as_deref())?;
+        if matches!(action, FileAction::OpenInBrowser) && !is_html_file(&path) {
+            return Err("仅支持在浏览器中打开 HTML 文件".into());
+        }
         if !matches!(action, FileAction::Resolve) {
             #[cfg(target_os = "windows")]
             {
@@ -326,6 +339,29 @@ mod tests {
         );
         let open = open_command(path, FileAction::Open);
         assert_eq!(open.get_args().collect::<Vec<_>>(), vec![path.as_os_str()]);
+        let browser = open_command(path, FileAction::OpenInBrowser);
+        assert_eq!(browser.get_args().collect::<Vec<_>>(), vec![path.as_os_str()]);
+    }
+
+    #[test]
+    fn validates_html_files_for_browser_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = dir.path().join("report.html");
+        let htm = dir.path().join("INDEX.HTM");
+        let md = dir.path().join("readme.md");
+        let sh = dir.path().join("run.sh");
+        let folder = dir.path().join("fake.html");
+        fs::write(&html, "<h1>ok</h1>").unwrap();
+        fs::write(&htm, "<h1>ok</h1>").unwrap();
+        fs::write(&md, "# md").unwrap();
+        fs::write(&sh, "echo hi").unwrap();
+        fs::create_dir(&folder).unwrap();
+
+        assert!(is_html_file(&html));
+        assert!(is_html_file(&htm));
+        assert!(!is_html_file(&md));
+        assert!(!is_html_file(&sh));
+        assert!(!is_html_file(&folder));
     }
 
     #[test]

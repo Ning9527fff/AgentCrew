@@ -11,6 +11,7 @@ import {
   gitOpenUrl,
   gitOverview,
   gitTurnFileDiff,
+  localFileAction,
   workspaceReadFile,
   type GitFileDiff,
   type GitOverview,
@@ -48,6 +49,7 @@ interface Props {
 }
 
 const WIDTH_STORAGE_KEY = "ai-gent.diff-drawer-width.v1";
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 function readSavedWidth(): number | null {
   try {
@@ -434,6 +436,7 @@ export default function TurnDiffDrawer({
   const [previewData, setPreviewData] = useState<WorkspaceFileContent | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewActionError, setPreviewActionError] = useState<string | null>(null);
   const [previewViewMode, setPreviewViewMode] = useState<"rendered" | "source">("rendered");
 
   const [drawerWidth, setDrawerWidth] = useState<number | null>(readSavedWidth);
@@ -441,6 +444,7 @@ export default function TurnDiffDrawer({
   const drawerRef = useRef<HTMLElement>(null);
 
   const isPreviewMode = Boolean(previewFile);
+  const previewTargetPath = previewData?.path ?? previewFile?.path ?? "";
   const previewFormat = useMemo(
     () => detectPreviewFormat(previewData?.display_path ?? previewFile?.path),
     [previewData?.display_path, previewFile?.path],
@@ -449,6 +453,7 @@ export default function TurnDiffDrawer({
     previewFormat ? previewViewMode : "source";
 
   useEffect(() => {
+    setPreviewActionError(null);
     const fmt = detectPreviewFormat(previewFile?.path);
     if (fmt && !previewFile?.line) {
       setPreviewViewMode("rendered");
@@ -456,6 +461,15 @@ export default function TurnDiffDrawer({
       setPreviewViewMode("source");
     }
   }, [previewFile?.path, previewFile?.line]);
+
+  const handlePreviewExternalAction = useCallback(() => {
+    if (!desktop || !previewTargetPath) return;
+    setPreviewActionError(null);
+    const action = previewFormat === "html" ? "open_in_browser" : "reveal";
+    void localFileAction(previewTargetPath, workspacePath, action).catch(cause => {
+      setPreviewActionError(String(cause).replace(/^Error:\s*/, ""));
+    });
+  }, [previewTargetPath, previewFormat, workspacePath]);
   const isWorkingMode = selectedTurnId === "__working__";
   const activeTurn = useMemo(
     () => turns.find(t => t.id === selectedTurnId) ?? turns.at(-1) ?? null,
@@ -735,6 +749,23 @@ export default function TurnDiffDrawer({
               </button>
             </div>
           )}
+          {isPreviewMode && desktop && previewTargetPath && !previewError && (
+            <button
+              type="button"
+              className="turn-diff-tool-btn"
+              onClick={handlePreviewExternalAction}
+              title={
+                previewFormat === "html"
+                  ? "在系统默认浏览器中打开"
+                  : IS_MAC
+                    ? "在访达中显示该文件"
+                    : "打开文件所在目录"
+              }
+            >
+              <Icon name={previewFormat === "html" ? "external" : "folder"} size={13} />
+              {previewFormat === "html" ? "浏览器打开" : IS_MAC ? "在访达中显示" : "打开目录"}
+            </button>
+          )}
           {!isPreviewMode && (
             <div className="turn-diff-seg" role="group" aria-label="Diff 布局">
               <button
@@ -851,6 +882,12 @@ export default function TurnDiffDrawer({
       {!isPreviewMode && diffError && (
         <div className="turn-diff-error" role="alert">
           <span>{diffError}</span>
+        </div>
+      )}
+
+      {isPreviewMode && previewActionError && (
+        <div className="turn-diff-error" role="alert">
+          <span>{previewActionError}</span>
         </div>
       )}
 
