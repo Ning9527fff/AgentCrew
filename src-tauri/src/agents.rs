@@ -80,9 +80,17 @@ pub fn list(store: &Store) -> Result<Vec<Agent>, String> {
         .query_map([], |r| {
             let provider_kind: String = r.get(2)?;
             let runtime_kind: String = r.get(8)?;
-            let runtime_label = providers::driver(&provider_kind)
-                .map(|d| d.runtime_label.to_owned())
-                .unwrap_or_else(|| runtime_kind.clone());
+            let runtime_version: Option<String> = r.get(6)?;
+            let runtime_label = if provider_kind == "api" {
+                runtime_version
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "API".to_owned())
+            } else {
+                providers::driver(&provider_kind)
+                    .map(|d| d.runtime_label.to_owned())
+                    .unwrap_or_else(|| runtime_kind.clone())
+            };
             let caps_raw: Option<String> = r.get(10)?;
             let capabilities = caps_raw
                 .as_deref()
@@ -97,7 +105,7 @@ pub fn list(store: &Store) -> Result<Vec<Agent>, String> {
                 registration_state: r.get(3)?,
                 availability: r.get(4)?,
                 enabled: r.get(5)?,
-                runtime_version: r.get(6)?,
+                runtime_version,
                 executable_path: r.get(9)?,
                 capabilities,
                 error: r.get(7)?,
@@ -387,7 +395,11 @@ pub fn auto_discover(
     store: &Store,
     auto_enable: bool,
 ) -> Result<Vec<DiscoveryItem>, String> {
-    let drivers = providers::all();
+    let drivers: Vec<&'static dyn providers::ProviderAdapter> = providers::all()
+        .iter()
+        .copied()
+        .filter(|adapter| adapter.supports_auto_discover())
+        .collect();
     let probe_results: Vec<(&'static dyn providers::ProviderAdapter, ProbeOutcome)> =
         std::thread::scope(|scope| {
             let handles: Vec<_> = drivers

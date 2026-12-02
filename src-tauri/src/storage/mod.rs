@@ -107,6 +107,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/028_wiki_private_default.sql"),
     include_str!("../../migrations/029_delegation_and_context.sql"),
     include_str!("../../migrations/030_notifications.sql"),
+    include_str!("../../migrations/031_api_agents.sql"),
 ];
 
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -167,6 +168,7 @@ fn cleanup_windows_verbatim_paths(tx: &rusqlite::Transaction<'_>) -> Result<(), 
         ("deepseek_sessions", "workspace_path"),
         ("gemini_sessions", "workspace_path"),
         ("claude_sessions", "workspace_path"),
+        ("api_sessions", "workspace_path"),
         ("agent_sessions", "workspace_path"),
         ("group_tasks", "workspace_path"),
         ("wiki_sources", "root_path"),

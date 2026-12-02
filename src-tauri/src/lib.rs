@@ -1,5 +1,6 @@
 mod agent_commands;
 mod agents;
+mod api_agent;
 mod attachments;
 mod chat_queue;
 mod claude;
@@ -51,6 +52,7 @@ pub fn run() {
             deepseek::recover(&store)?;
             gemini::recover(&store)?;
             claude::recover(&store)?;
+            api_agent::recover(&store)?;
             collaboration::recover(&store)?;
             delegation::recover(&store)?;
             chat_queue::recover(&store)?;
@@ -61,6 +63,7 @@ pub fn run() {
             app.manage(deepseek::Runtime::default());
             app.manage(gemini::Runtime::default());
             app.manage(claude::Runtime::default());
+            app.manage(api_agent::Runtime::default());
             app.manage(deepseek::ExecutionGate::default());
             app.manage(std::sync::Arc::new(pairing::Service::default()));
             {
@@ -129,6 +132,10 @@ pub fn run() {
             agent_commands::pairing_create,
             agent_commands::pairing_snapshot,
             agent_commands::pairing_cancel,
+            agent_commands::api_agent_test,
+            agent_commands::api_agent_create,
+            agent_commands::api_agent_update,
+            agent_commands::api_agent_config_get,
             lifecycle::dispatch_control,
             lifecycle::dispatch_snapshot,
             commands::app_info,

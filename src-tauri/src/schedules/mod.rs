@@ -465,6 +465,7 @@ fn resolve_fallback_model(store: &Store, provider_kind: &str) -> Option<String> 
         "deepseek" => "deepseek_sessions",
         "gemini" => "gemini_sessions",
         "claude" => "claude_sessions",
+        "api" => "api_sessions",
         _ => return None,
     };
     let sql = format!(

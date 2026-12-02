@@ -373,6 +373,63 @@ export const forkConversation = (params: { agent: string; projectId?: string | n
 export const probeAgent = (agent: string) => invoke<Probe>("agent_probe", { agent });
 export const probeCodex = () => probeAgent("codex");
 export const probeDeepSeek = () => probeAgent("deepseek");
+
+export interface ApiAgentInput {
+  display_name: string;
+  protocol: "openai-chat" | "anthropic";
+  base_url: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  default_model: string;
+  models: string[];
+  system_prompt: string;
+  temperature?: number | null;
+  max_context_tokens?: number | null;
+}
+
+export interface ApiAgentConfig {
+  agent_id: string;
+  display_name: string;
+  protocol: "openai-chat" | "anthropic";
+  base_url: string;
+  has_api_key: boolean;
+  api_key_hint: string;
+  default_model: string;
+  models: string[];
+  system_prompt: string;
+  temperature: number | null;
+  max_context_tokens: number;
+}
+
+export interface ApiAgentTestResult {
+  ok: boolean;
+  latency_ms: number;
+  models: string[];
+  protocol: string;
+  base_url: string;
+}
+
+export const testApiAgent = (params: { protocol: string; baseUrl: string; apiKey: string }) =>
+  invoke<ApiAgentTestResult>("api_agent_test", {
+    protocol: params.protocol,
+    baseUrl: params.baseUrl,
+    apiKey: params.apiKey,
+  });
+
+export const createApiAgent = async (input: ApiAgentInput) => {
+  const result = await invoke<{ agent_id: string }>("api_agent_create", { input });
+  await refreshAgents();
+  return result;
+};
+
+export const updateApiAgent = async (agentId: string, input: ApiAgentInput) => {
+  const result = await invoke<{ agent_id: string }>("api_agent_update", { agentId, input });
+  await refreshAgents();
+  return result;
+};
+
+export const getApiAgentConfig = (agentId: string) =>
+  invoke<ApiAgentConfig>("api_agent_config_get", { agentId });
 export const running = (status?: string) => ["starting", "running", "waiting_approval", "cancel_requested", "stopping"].includes(status ?? "");
 export const statusLabels: Record<string, string> = { idle: "就绪", starting: "正在启动", running: "正在处理", waiting_approval: "等待你批准", cancel_requested: "正在取消", stopping: "清理进程中", completed: "本轮完成", cancelled: "已取消", failed: "执行失败", interrupted: "执行已中断" };
 export function clock(value: string | null) { return value ? new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : ""; }

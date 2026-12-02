@@ -59,7 +59,7 @@ pub async fn agent_probe(app: tauri::AppHandle, agent: String) -> Result<Value, 
         if adapter.is_busy(&store) {
             return Err("当前有任务正在执行，请等待完成后再重新检测。".into());
         }
-        let result = adapter.probe(&app, &store);
+        let result = adapter.probe_agent(&app, &store, &agent);
         agents::record_probe(&store, &agent, &result)?;
         crate::events::emit_agents_sync();
         result
@@ -524,7 +524,7 @@ pub async fn agent_update(
         let gate=app.state::<crate::deepseek::ExecutionGate>();
         let _guard=gate.0.lock().map_err(|e|e.to_string())?;
         let store=app.state::<Store>();
-        let busy: bool=store.connect()?.query_row("SELECT EXISTS(SELECT 1 FROM group_task_members m JOIN group_tasks t ON t.id=m.task_id WHERE m.agent=?1 AND t.status IN ('running','paused','cancelling')) OR EXISTS(SELECT 1 FROM codex_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM claude_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",[&agent],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let busy: bool=store.connect()?.query_row("SELECT EXISTS(SELECT 1 FROM group_task_members m JOIN group_tasks t ON t.id=m.task_id WHERE m.agent=?1 AND t.status IN ('running','paused','cancelling')) OR EXISTS(SELECT 1 FROM codex_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM claude_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM api_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",[&agent],|r|r.get(0)).map_err(|e|e.to_string())?;
         if busy {return Err("请先停止相关任务，再停用或移除成员。".into());}
         store.connect()?.execute("UPDATE agents SET enabled=?2,registration_state=CASE WHEN ?3 THEN 'revoked' ELSE registration_state END,availability=CASE WHEN ?2 THEN 'checking' ELSE 'disabled' END WHERE id=?1",params![agent,enabled && !revoke,revoke]).map_err(|e|e.to_string())?;
         crate::events::emit_agents_sync();
@@ -615,4 +615,48 @@ pub async fn agent_queue_send_now(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn api_agent_test(
+    protocol: String,
+    base_url: String,
+    api_key: String,
+) -> Result<Value, String> {
+    crate::api_agent::test_connection(&protocol, &base_url, &api_key).await
+}
+
+#[tauri::command]
+pub async fn api_agent_create(
+    app: tauri::AppHandle,
+    input: crate::api_agent::ApiAgentInput,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Store>();
+        crate::api_agent::create(&store, input)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn api_agent_update(
+    app: tauri::AppHandle,
+    agent_id: String,
+    input: crate::api_agent::ApiAgentInput,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = app.state::<Store>();
+        crate::api_agent::update(&store, &agent_id, input)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn api_agent_config_get(
+    store: tauri::State<'_, Store>,
+    agent_id: String,
+) -> Result<crate::api_agent::ApiAgentConfigPublic, String> {
+    crate::api_agent::get_config_public(&store, &agent_id)
 }

@@ -1267,3 +1267,62 @@
   background: rgba(245, 158, 11, 0.2);
   color: #fcd34d;
 }
+
+
+/* API Agent Onboarding & Management (Dark Theme) */
+:root[data-theme="dark"] .add-agent-tabs {
+  background: #162033;
+  border-color: #243045;
+}
+:root[data-theme="dark"] .add-agent-tabs button {
+  color: #94a3b8;
+}
+:root[data-theme="dark"] .add-agent-tabs button.active {
+  background: #0f172a;
+  color: #818cf8;
+}
+:root[data-theme="dark"] .preset-chip {
+  background: #1e293b;
+  color: #cbd5e1;
+}
+:root[data-theme="dark"] .preset-chip:hover {
+  border-color: #475569;
+}
+:root[data-theme="dark"] .preset-chip.active {
+  background: rgba(99, 102, 241, 0.2);
+  border-color: #6366f1;
+  color: #a5b4fc;
+}
+:root[data-theme="dark"] .api-input-eye:hover {
+  background: #1e293b;
+  color: #f1f5f9;
+}
+:root[data-theme="dark"] .api-model-box {
+  background: #0f172a;
+  border-color: #243045;
+}
+:root[data-theme="dark"] .api-model-status.ok {
+  color: #34d399;
+}
+:root[data-theme="dark"] .api-model-status.err {
+  color: #f87171;
+}
+:root[data-theme="dark"] .api-model-pill {
+  background: #162033;
+  border-color: #334155;
+  color: #cbd5e1;
+}
+:root[data-theme="dark"] .api-model-pill.selected {
+  background: rgba(99, 102, 241, 0.2);
+  border-color: #6366f1;
+  color: #a5b4fc;
+}
+:root[data-theme="dark"] .api-cap-notice {
+  background: #162033;
+  border-color: #243045;
+  color: #94a3b8;
+}
+:root[data-theme="dark"] .provider-cap-pill.api-only {
+  background: rgba(99, 102, 241, 0.2);
+  color: #a5b4fc;
+}

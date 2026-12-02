@@ -59,6 +59,7 @@ interface Props {
   onDiscover: () => void;
   onProbeAgent: (agent: Agent) => void;
   onOpenPairing: () => void;
+  onEditApiAgent: (agent: Agent) => void;
   onToggleDispatch: () => void;
   onError: (message: string) => void;
   onClose: () => void;
@@ -71,12 +72,17 @@ function formatVersion(version?: string | null): string | null {
   return /^[0-9]/.test(trimmed) ? `v${trimmed}` : trimmed;
 }
 
-function capabilityTags(caps?: ProviderCapabilities | null): string[] {
+function capabilityTags(caps?: ProviderCapabilities | null, providerKind?: string): string[] {
   if (!caps) return [];
   const tags: string[] = [];
-  if (caps.tools) tags.push("工具");
+  if (caps.tools) {
+    tags.push("工具");
+  } else if (providerKind === "api") {
+    tags.push("流式");
+    tags.push("仅对话/评审");
+  }
   if (caps.approval) tags.push("审批");
-  if (caps.resume) tags.push("恢复");
+  if (caps.resume && providerKind !== "api") tags.push("恢复");
   if (caps.cancel) tags.push("取消");
   if (caps.acp) tags.push("ACP");
   return tags;
@@ -89,7 +95,7 @@ function memberStatus(agent: Agent, discovery?: DiscoveryItem, isProbing?: boole
   if (!agent.enabled) return { label: "已停用", tone: "muted" };
   if (agent.registration_state !== "active") return { label: "接入失败", tone: "warn" };
   if (discovery?.status === "needs_auth" || (agent.availability === "degraded" && agent.error)) {
-    return { label: "需原厂登录", tone: "warn" };
+    return { label: agent.provider_kind === "api" ? "配置异常" : "需原厂登录", tone: "warn" };
   }
   if (agent.availability === "ready") return { label: "已就绪", tone: "ready" };
   return { label: "未连接", tone: "muted" };
@@ -115,6 +121,7 @@ export default function SettingsDialog({
   onDiscover,
   onProbeAgent,
   onOpenPairing,
+  onEditApiAgent,
   onToggleDispatch,
   onError,
   onClose,
@@ -744,7 +751,7 @@ export default function SettingsDialog({
                     const version = formatVersion(liveProbe?.version ?? disc?.version ?? member.runtime_version);
                     const authLabel = liveProbe?.auth ?? disc?.auth ?? null;
                     const runtimeLabel = member.runtime_label ?? disc?.runtime_label ?? member.runtime_kind ?? member.provider_kind;
-                    const caps = capabilityTags(member.capabilities ?? disc?.capabilities);
+                    const caps = capabilityTags(member.capabilities ?? disc?.capabilities, member.provider_kind);
                     const metaParts: string[] = [];
                     if (authLabel) metaParts.push(authLabel);
                     if (modelCount > 0) metaParts.push(`${modelCount} 个模型`);
@@ -770,7 +777,7 @@ export default function SettingsDialog({
                             {caps.length > 0 && (
                               <div className="provider-caps" aria-label="支持能力">
                                 {caps.map(tag => (
-                                  <span className="provider-cap-pill" key={tag}>{tag}</span>
+                                  <span className={`provider-cap-pill ${tag.includes("仅对话") ? "api-only" : ""}`} key={tag}>{tag}</span>
                                 ))}
                               </div>
                             )}
@@ -778,6 +785,15 @@ export default function SettingsDialog({
                           </div>
                         </div>
                         <div className="provider-card-actions">
+                          {member.provider_kind === "api" && (
+                            <button
+                              className="outline-button"
+                              disabled={!desktop}
+                              onClick={() => onEditApiAgent(member)}
+                            >
+                              编辑配置
+                            </button>
+                          )}
                           {member.registration_state === "active" && member.enabled && (
                             <button
                               className="outline-button"

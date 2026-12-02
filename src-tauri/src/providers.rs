@@ -1,4 +1,4 @@
-use crate::{claude, codex, deepseek, gemini, storage::Store};
+use crate::{api_agent, claude, codex, deepseek, gemini, storage::Store};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::Manager;
@@ -42,7 +42,20 @@ pub trait ProviderAdapter: Sync {
         false
     }
 
+    fn supports_auto_discover(&self) -> bool {
+        true
+    }
+
     fn probe(&self, app: &tauri::AppHandle, store: &Store) -> Result<Value, String>;
+
+    fn probe_agent(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        _agent_id: &str,
+    ) -> Result<Value, String> {
+        self.probe(app, store)
+    }
 
     fn capabilities(&self, _probe: &Value) -> Value {
         ProviderCapabilities {
@@ -470,13 +483,103 @@ impl ProviderAdapter for ClaudeAdapter {
     }
 }
 
+struct ApiAdapter;
+
+impl ProviderAdapter for ApiAdapter {
+    fn driver(&self) -> ProviderDriver {
+        ProviderDriver {
+            provider_kind: "api",
+            display_name: "API Agent",
+            runtime_kind: "api-http",
+            runtime_label: "API",
+            session_table: "api_sessions",
+            auth_hint: "请在「设置 → 成员与接入」中检查该 API 成员的 Base URL 与 API Key 配置。",
+        }
+    }
+
+    fn supports_auto_discover(&self) -> bool {
+        false
+    }
+
+    fn probe(&self, _app: &tauri::AppHandle, _store: &Store) -> Result<Value, String> {
+        Err("API 成员请按具体实例配置进行检测。".into())
+    }
+
+    fn probe_agent(
+        &self,
+        _app: &tauri::AppHandle,
+        store: &Store,
+        agent_id: &str,
+    ) -> Result<Value, String> {
+        api_agent::probe_agent(store, agent_id)
+    }
+
+    fn capabilities(&self, _probe: &Value) -> Value {
+        ProviderCapabilities {
+            resume: true,
+            cancel: true,
+            approval: false,
+            tools: false,
+            streaming: true,
+            acp: false,
+            steer: false,
+        }
+        .to_value()
+    }
+
+    fn session(
+        &self,
+        _app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Value, String> {
+        api_agent::session(store, runtime_conversation)
+    }
+
+    fn send_with_context(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+        model: &str,
+        text: &str,
+        role: &str,
+        extra_context: Option<&str>,
+    ) -> Result<Value, String> {
+        app.state::<api_agent::Runtime>().send_recorded_with_context(
+            store,
+            runtime_conversation,
+            model,
+            text,
+            role,
+            extra_context,
+        )
+    }
+
+    fn cancel(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Value, String> {
+        app.state::<api_agent::Runtime>()
+            .cancel(store, runtime_conversation)
+    }
+}
+
 static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
 static DEEPSEEK_ADAPTER: DeepSeekAdapter = DeepSeekAdapter;
 static GEMINI_ADAPTER: GeminiAdapter = GeminiAdapter;
 static CLAUDE_ADAPTER: ClaudeAdapter = ClaudeAdapter;
+static API_ADAPTER: ApiAdapter = ApiAdapter;
 
-pub static BUILT_IN_DRIVERS: &[&'static dyn ProviderAdapter] =
-    &[&CODEX_ADAPTER, &DEEPSEEK_ADAPTER, &GEMINI_ADAPTER, &CLAUDE_ADAPTER];
+pub static BUILT_IN_DRIVERS: &[&'static dyn ProviderAdapter] = &[
+    &CODEX_ADAPTER,
+    &DEEPSEEK_ADAPTER,
+    &GEMINI_ADAPTER,
+    &CLAUDE_ADAPTER,
+    &API_ADAPTER,
+];
 
 pub fn all() -> &'static [&'static dyn ProviderAdapter] {
     BUILT_IN_DRIVERS

@@ -63,6 +63,7 @@ fn session_busy(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, String
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
          OR EXISTS(SELECT 1 FROM claude_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
+         OR EXISTS(SELECT 1 FROM api_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
          OR EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
          OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",
         [id],
@@ -84,7 +85,8 @@ impl Store {
                         (SELECT status FROM codex_sessions WHERE conversation_id=s.conversation_id AND status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
                         (SELECT status FROM deepseek_sessions WHERE conversation_id=s.conversation_id AND status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
                         (SELECT g.status FROM gemini_sessions g JOIN agent_sessions a ON a.runtime_conversation_id=g.conversation_id WHERE a.conversation_id=s.conversation_id AND g.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
-                        (SELECT c.status FROM claude_sessions c JOIN agent_sessions a ON a.runtime_conversation_id=c.conversation_id WHERE a.conversation_id=s.conversation_id AND c.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1)
+                        (SELECT c.status FROM claude_sessions c JOIN agent_sessions a ON a.runtime_conversation_id=c.conversation_id WHERE a.conversation_id=s.conversation_id AND c.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
+                        (SELECT p.status FROM api_sessions p JOIN agent_sessions a ON a.runtime_conversation_id=p.conversation_id WHERE a.conversation_id=s.conversation_id AND p.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1)
                     ),
                     COALESCE((SELECT MAX(sequence) FROM codex_messages WHERE conversation_id=s.conversation_id), 0) AS last_seq,
                     (s.is_default = 0 AND (
@@ -235,6 +237,7 @@ impl Store {
             "deepseek_sessions",
             "gemini_sessions",
             "claude_sessions",
+            "api_sessions",
             "reasoning_preferences",
             "speed_preferences",
         ] {

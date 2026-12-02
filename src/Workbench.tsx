@@ -33,6 +33,7 @@ export default function Workbench() {
   const hasCodexConnected = agents.some(agent => agent.id === "codex" && agent.connected);
   const hasDeepseekConnected = agents.some(agent => agent.id === "deepseek" && agent.connected);
   const [pairing, setPairing] = useState(false);
+  const [editingApiAgent, setEditingApiAgent] = useState<{ id: string; name: string } | null>(null);
   const [invitation, setInvitation] = useState<Invitation | null>(null);
   const [paused, setPaused] = useState(false);
   const [discovering, setDiscovering] = useState(false);
@@ -1313,7 +1314,22 @@ export default function Workbench() {
       </form>
     </Dialog>}
     {deleteSession && <DeleteSessionDialog session={deleteSession} onClose={() => setDeleteSession(null)} onDeleted={sessionDeleted} />}
-    {pairing && <PairingDialog invitation={invitation} onInvitation={setInvitation} onClose={()=>setPairing(false)}/> }
+    {pairing && (
+      <PairingDialog
+        invitation={invitation}
+        onInvitation={setInvitation}
+        editingAgentId={editingApiAgent?.id ?? null}
+        editingAgentName={editingApiAgent?.name ?? null}
+        onApiSaved={(agentId, isEdit) => {
+          void probeById(agentId, false);
+          notify(isEdit ? "API 成员配置已更新" : "已添加 API 成员到工作台");
+        }}
+        onClose={() => {
+          setPairing(false);
+          setEditingApiAgent(null);
+        }}
+      />
+    )}
     {settings && (
       <SettingsDialog
         initialTab={settingsTab}
@@ -1334,7 +1350,16 @@ export default function Workbench() {
         onRefreshUsage={() => void refreshUsage()}
         onDiscover={() => void discoverLocalAgents(true)}
         onProbeAgent={agent => void probeSingleAgent(agent)}
-        onOpenPairing={() => { setSettings(false); setPairing(true); }}
+        onOpenPairing={() => {
+          setSettings(false);
+          setEditingApiAgent(null);
+          setPairing(true);
+        }}
+        onEditApiAgent={agent => {
+          setSettings(false);
+          setEditingApiAgent({ id: agent.id, name: agent.name });
+          setPairing(true);
+        }}
         onToggleDispatch={() => void toggleDispatch()}
         onError={setError}
         onClose={() => setSettings(false)}
