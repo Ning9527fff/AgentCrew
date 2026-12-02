@@ -3,11 +3,124 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::Read,
     process::{Command, Stdio},
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tauri::Manager;
+
+const STARTING_TIMEOUT: Duration = Duration::from_secs(60);
+const RUNNING_STALL_WARN_AFTER: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone)]
+struct MemberRunWatch {
+    started_at: Instant,
+    last_activity_at: Instant,
+    last_seen_seq: i64,
+    stall_warned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivenessDecision {
+    Active,
+    WarnStalled,
+    StartupTimeout,
+}
+
+static MEMBER_RUN_WATCH: OnceLock<Mutex<HashMap<(String, String), MemberRunWatch>>> =
+    OnceLock::new();
+
+fn member_watches() -> &'static Mutex<HashMap<(String, String), MemberRunWatch>> {
+    MEMBER_RUN_WATCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reset_member_watch(task_id: &str, agent: &str, start_seq: i64) {
+    let now = Instant::now();
+    if let Ok(mut guard) = member_watches().lock() {
+        guard.insert(
+            (task_id.to_owned(), agent.to_owned()),
+            MemberRunWatch {
+                started_at: now,
+                last_activity_at: now,
+                last_seen_seq: start_seq,
+                stall_warned: false,
+            },
+        );
+    }
+}
+
+fn clear_member_watch(task_id: &str, agent: &str) {
+    if let Ok(mut guard) = member_watches().lock() {
+        guard.remove(&(task_id.to_owned(), agent.to_owned()));
+    }
+}
+
+fn check_member_liveness(
+    now: Instant,
+    watch: &mut MemberRunWatch,
+    status: Option<&str>,
+    has_thread: bool,
+    latest_seq: i64,
+) -> LivenessDecision {
+    if latest_seq > watch.last_seen_seq {
+        watch.last_seen_seq = latest_seq;
+        watch.last_activity_at = now;
+        watch.stall_warned = false;
+        return LivenessDecision::Active;
+    }
+    if status == Some("waiting_approval") {
+        // Waiting for user approval is not a hung turn; keep refreshing activity timestamp.
+        watch.last_activity_at = now;
+        return LivenessDecision::Active;
+    }
+    if status == Some("starting")
+        && !has_thread
+        && now.saturating_duration_since(watch.started_at) >= STARTING_TIMEOUT
+    {
+        return LivenessDecision::StartupTimeout;
+    }
+    if matches!(status, Some("running" | "starting"))
+        && !watch.stall_warned
+        && now.saturating_duration_since(watch.last_activity_at) >= RUNNING_STALL_WARN_AFTER
+    {
+        watch.stall_warned = true;
+        return LivenessDecision::WarnStalled;
+    }
+    LivenessDecision::Active
+}
+
+fn observe_member_liveness(
+    store: &Store,
+    current: &Task,
+    status: Option<&str>,
+    has_thread: bool,
+) -> Result<LivenessDecision, String> {
+    let latest_seq: i64 = store
+        .connect()?
+        .query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM codex_messages WHERE conversation_id=?1 AND agent=?2 AND role IN ('assistant','tool','thinking')",
+            params![current.conversation_id, current.current_agent],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let now = Instant::now();
+    let Ok(mut guard) = member_watches().lock() else {
+        return Ok(LivenessDecision::Active);
+    };
+    let entry = guard
+        .entry((current.id.clone(), current.current_agent.clone()))
+        .or_insert(MemberRunWatch {
+            started_at: now,
+            last_activity_at: now,
+            last_seen_seq: current.sequence_start.max(latest_seq),
+            stall_warned: false,
+        });
+    Ok(check_member_liveness(
+        now, entry, status, has_thread, latest_seq,
+    ))
+}
 
 #[cfg(test)]
 mod tests;
@@ -540,8 +653,6 @@ fn prepare_input(store: &Store, current: &Task) -> Result<bool, String> {
 }
 
 fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
-    let gate = app.state::<deepseek::ExecutionGate>();
-    let _guard = gate.0.lock().map_err(|e| e.to_string())?;
     if app
         .state::<crate::lifecycle::Lifecycle>()
         .exiting
@@ -550,11 +661,22 @@ fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let store = app.state::<Store>();
+    // Keep ExecutionGate scoped strictly to provider send/cancel calls so heavy read-only I/O
+    // (e.g. git status snapshots in task_results::capture) never stalls unrelated chats or queues.
     tick_with(
         &store,
         id,
         &|current| provider_snapshot(app, &store, current),
         &|current, prompt| {
+            let gate = app.state::<deepseek::ExecutionGate>();
+            let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+            if app
+                .state::<crate::lifecycle::Lifecycle>()
+                .exiting
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("应用正在退出，已取消本次派发。".into());
+            }
             crate::agents::send(
                 app,
                 &store,
@@ -566,7 +688,11 @@ fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
             )?;
             Ok(())
         },
-        &|current| cancel_member(app, &store, current),
+        &|current| {
+            let gate = app.state::<deepseek::ExecutionGate>();
+            let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+            cancel_member(app, &store, current)
+        },
     )
 }
 
@@ -663,11 +789,29 @@ fn tick_member(
                     )
                     .map_err(|e| e.to_string())?;
             } else if session["status"].as_str().is_some_and(codex::active) {
+                match observe_member_liveness(store, current, session["status"].as_str(), false)? {
+                    LivenessDecision::StartupTimeout => {
+                        clear_member_watch(&current.id, &current.current_agent);
+                        return Err("启动超时（超过 60 秒未建立会话），已自动中断。".into());
+                    }
+                    LivenessDecision::WarnStalled => {
+                        let _ = note(
+                            &*store.connect()?,
+                            &current.conversation_id,
+                            &format!(
+                                "提示：{} 已超过 10 分钟无新输出，可能已卡住；若无需继续等待，可点击停止并重试。",
+                                current.current_agent
+                            ),
+                        );
+                    }
+                    LivenessDecision::Active => {}
+                }
                 return Ok(());
             }
         } else if session_thread != current.thread_id.as_deref()
             || (current.turn_id.is_some() && session_turn != current.turn_id.as_deref())
         {
+            clear_member_watch(&current.id, &current.current_agent);
             return Err("会话或轮次标识不匹配，未接收旧回执".into());
         } else if current.turn_id.is_none() && session_turn.is_some() {
             store
@@ -679,8 +823,27 @@ fn tick_member(
                 .map_err(|e| e.to_string())?;
         }
         if session["status"].as_str().is_some_and(codex::active) {
+            let has_thread = current.thread_id.is_some() || session_thread.is_some();
+            match observe_member_liveness(store, current, session["status"].as_str(), has_thread)? {
+                LivenessDecision::StartupTimeout => {
+                    clear_member_watch(&current.id, &current.current_agent);
+                    return Err("启动超时（超过 60 秒未建立会话），已自动中断。".into());
+                }
+                LivenessDecision::WarnStalled => {
+                    let _ = note(
+                        &*store.connect()?,
+                        &current.conversation_id,
+                        &format!(
+                            "提示：{} 已超过 10 分钟无新输出，可能已卡住；若无需继续等待，可点击停止并重试。",
+                            current.current_agent
+                        ),
+                    );
+                }
+                LivenessDecision::Active => {}
+            }
             return Ok(());
         }
+        clear_member_watch(&current.id, &current.current_agent);
         task_results::finish(
             store,
             current,
@@ -806,6 +969,7 @@ fn tick_member(
     tx.execute("UPDATE agent_attempts SET phase='running',native_run_id=?3 WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected')",params![current.id,current.current_agent,thread.unwrap_or("")]).map_err(|e|e.to_string())?;
     tx.execute("UPDATE group_task_inputs SET status='delivered' WHERE task_id=?1 AND target_agent=?2 AND status='selected'",params![current.id,current.current_agent]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    reset_member_watch(&current.id, &current.current_agent, start);
     Ok(())
 }
 
@@ -914,6 +1078,7 @@ fn stop_members_with(
     let mut errors = Vec::new();
     for agent in member_ids(store, id)? {
         let member = member_task(store, id, &agent)?;
+        clear_member_watch(id, &agent);
         if let Err(error) = cancel(&member) {
             member_status(store, &member, "blocked", Some(&error))?;
             errors.push(format!("{agent}：{error}"));

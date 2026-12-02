@@ -460,3 +460,94 @@ fn stop_command_and_review_counterparty_support_all_group_members() {
     assert!(label.contains("Gemini") || label.contains("gemini"));
     assert!(label.contains("Codex") || label.contains("codex"));
 }
+
+#[test]
+fn liveness_check_detects_startup_timeout_and_running_stall_without_false_positives() {
+    let base = Instant::now();
+    let mut watch = MemberRunWatch {
+        started_at: base,
+        last_activity_at: base,
+        last_seen_seq: 10,
+        stall_warned: false,
+    };
+    // Within startup timeout -> still active.
+    assert_eq!(
+        check_member_liveness(
+            base + Duration::from_secs(30),
+            &mut watch,
+            Some("starting"),
+            false,
+            10
+        ),
+        LivenessDecision::Active
+    );
+    // Past startup timeout without thread_id -> StartupTimeout.
+    assert_eq!(
+        check_member_liveness(
+            base + STARTING_TIMEOUT,
+            &mut watch,
+            Some("starting"),
+            false,
+            10
+        ),
+        LivenessDecision::StartupTimeout
+    );
+
+    // Waiting for user approval should never trigger stall warning.
+    let mut running_watch = MemberRunWatch {
+        started_at: base,
+        last_activity_at: base,
+        last_seen_seq: 10,
+        stall_warned: false,
+    };
+    assert_eq!(
+        check_member_liveness(
+            base + RUNNING_STALL_WARN_AFTER + Duration::from_secs(120),
+            &mut running_watch,
+            Some("waiting_approval"),
+            true,
+            10
+        ),
+        LivenessDecision::Active
+    );
+
+    // Running silently past threshold warns once, then stays Active until new output resets it.
+    let after_approval = running_watch.last_activity_at;
+    assert_eq!(
+        check_member_liveness(
+            after_approval + RUNNING_STALL_WARN_AFTER,
+            &mut running_watch,
+            Some("running"),
+            true,
+            10
+        ),
+        LivenessDecision::WarnStalled
+    );
+    assert_eq!(
+        check_member_liveness(
+            after_approval + RUNNING_STALL_WARN_AFTER + Duration::from_secs(30),
+            &mut running_watch,
+            Some("running"),
+            true,
+            10
+        ),
+        LivenessDecision::Active
+    );
+    // New output resets activity timestamp and allows future warnings if it stalls again.
+    let resumed_at = after_approval + RUNNING_STALL_WARN_AFTER + Duration::from_secs(60);
+    assert_eq!(
+        check_member_liveness(resumed_at, &mut running_watch, Some("running"), true, 11),
+        LivenessDecision::Active
+    );
+    assert!(!running_watch.stall_warned);
+    assert_eq!(
+        check_member_liveness(
+            resumed_at + RUNNING_STALL_WARN_AFTER,
+            &mut running_watch,
+            Some("running"),
+            true,
+            11
+        ),
+        LivenessDecision::WarnStalled
+    );
+}
