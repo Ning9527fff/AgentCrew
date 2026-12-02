@@ -551,3 +551,69 @@ fn liveness_check_detects_startup_timeout_and_running_stall_without_false_positi
         LivenessDecision::WarnStalled
     );
 }
+
+#[test]
+fn concurrent_write_tasks_in_same_workspace_serialize_while_readonly_stays_parallel() {
+    let (_dir, store, group) = fixture();
+    let root = store.conversation_root(&group).unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(&format!(
+            "DELETE FROM group_task_inputs;
+             UPDATE group_tasks SET workspace_path='{}' WHERE id='task';
+             UPDATE group_task_members SET model='model';",
+            root.replace('\'', "''")
+        ))
+        .unwrap();
+    // Both members receive explicit code-modification tasks in the same workspace.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text) VALUES('task','write-1','codex','model','请修改 src/App.tsx 修复按钮样式')",
+            [],
+        )
+        .unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text) VALUES('task','write-2','deepseek','model','请修改 src/Workbench.tsx 重构侧边栏')",
+            [],
+        )
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    // Only codex should launch first; deepseek must wait to avoid workspace write conflicts.
+    assert_eq!(*providers.starts.borrow(), ["codex"]);
+    assert_eq!(member_task(&store, "task", "codex").unwrap().status, "running");
+    assert_eq!(member_task(&store, "task", "deepseek").unwrap().status, "starting");
+
+    // Once codex finishes, the next tick immediately launches deepseek.
+    providers.finish(&store, &group, "codex", "已修改 src/App.tsx。");
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["codex", "deepseek"]);
+    assert_eq!(member_task(&store, "task", "deepseek").unwrap().status, "running");
+
+    // While deepseek is running a write task, a read-only review task for codex runs in parallel without waiting.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text) VALUES('task','ro-1','codex','model','请只读复核当前架构方案，不要修改文件')",
+            [],
+        )
+        .unwrap();
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["codex", "deepseek", "codex"]);
+
+    // Verify dispatch mode parsing as well.
+    let parsed = dispatch::parse_dispatch_blocks(
+        "```agentcrew-dispatch\n[{\"to\":\"codex\",\"instruction\":\"检查问题\",\"mode\":\"read_only\"},{\"to\":\"deepseek\",\"instruction\":\"处理一下\",\"mode\":\"write\"}]\n```",
+    );
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].mode.as_deref(), Some("read_only"));
+    assert_eq!(parsed[1].mode.as_deref(), Some("write"));
+}

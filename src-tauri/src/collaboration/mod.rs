@@ -3,7 +3,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
@@ -31,6 +31,111 @@ enum LivenessDecision {
 
 static MEMBER_RUN_WATCH: OnceLock<Mutex<HashMap<(String, String), MemberRunWatch>>> =
     OnceLock::new();
+static WRITE_WAIT_NOTIFIED: OnceLock<Mutex<HashSet<(String, String, String)>>> = OnceLock::new();
+
+fn write_wait_notified() -> &'static Mutex<HashSet<(String, String, String)>> {
+    WRITE_WAIT_NOTIFIED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_write_intent_text(raw: &str) -> bool {
+    let body = decode_dispatch_return_to(raw).1;
+    // For structured dispatch messages, inspect the mode tag and actual instruction after the template header.
+    let effective = if let Some((_, after_mode)) = body.split_once("[mode:read_only]") {
+        let _ = after_mode;
+        return false;
+    } else if body.contains("[mode:write]") {
+        return true;
+    } else if body.starts_with("来自 ") {
+        body.rsplit_once("\n\n").map(|(_, tail)| tail).unwrap_or(body)
+    } else {
+        body
+    };
+    let lower = effective.to_ascii_lowercase();
+    if ["只读", "不要修改文件", "不修改文件", "只读检查", "只读复核", "read_only", "read-only"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return false;
+    }
+    [
+        "修改", "改写", "修复", "实现", "重构", "编写", "新增文件", "删除文件", "写入", "写测试",
+        "改为", "替换", "edit ", "modify ", "implement ", "refactor ", "fix ", "patch ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn member_input_text(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    agent: &str,
+    source_message: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(msg) = source_message.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    connection
+        .query_row(
+            "SELECT text FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND message_id=?3 ORDER BY id DESC LIMIT 1",
+            params![task_id, agent, msg],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn workspace_write_conflict_holder(
+    store: &Store,
+    current: &Task,
+    root: &str,
+) -> Result<Option<String>, String> {
+    if root.trim().is_empty() {
+        return Ok(None);
+    }
+    let connection = store.connect()?;
+    let Some(own_text) = member_input_text(
+        &connection,
+        &current.id,
+        &current.current_agent,
+        current.pending_source_message.as_deref(),
+    )? else {
+        return Ok(None);
+    };
+    if !is_write_intent_text(&own_text) {
+        return Ok(None);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT m.task_id, m.agent, m.source_message
+             FROM group_task_members m
+             JOIN group_tasks t ON t.id = m.task_id
+             WHERE m.status = 'running'
+               AND t.workspace_path = ?1
+               AND NOT (m.task_id = ?2 AND m.agent = ?3)
+             ORDER BY m.agent",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(params![root, current.id, current.current_agent], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (other_task_id, other_agent, other_msg) = row.map_err(|e| e.to_string())?;
+        if let Some(other_text) =
+            member_input_text(&connection, &other_task_id, &other_agent, other_msg.as_deref())?
+        {
+            if is_write_intent_text(&other_text) {
+                return Ok(Some(other_agent));
+            }
+        }
+    }
+    Ok(None)
+}
 
 fn member_watches() -> &'static Mutex<HashMap<(String, String), MemberRunWatch>> {
     MEMBER_RUN_WATCH.get_or_init(|| Mutex::new(HashMap::new()))
@@ -913,6 +1018,31 @@ fn tick_member(
         .is_some_and(|expected| expected != &root)
     {
         return Err("任务工作目录已变化，未继续执行；请重新指派".into());
+    }
+    let wait_key = (
+        current.id.clone(),
+        current.current_agent.clone(),
+        current.pending_source_message.clone().unwrap_or_default(),
+    );
+    if let Some(holder) = workspace_write_conflict_holder(store, &current, &root)? {
+        let should_notify = write_wait_notified()
+            .lock()
+            .map(|mut guard| guard.insert(wait_key))
+            .unwrap_or(false);
+        if should_notify {
+            let _ = note(
+                &connection,
+                &current.conversation_id,
+                &format!(
+                    "检测到同工作目录已有成员（{holder}）正在修改代码，{} 的代码修改任务已自动排队，待其完成后立即执行以避免文件冲突。",
+                    current.current_agent
+                ),
+            );
+        }
+        return Ok(());
+    }
+    if let Ok(mut guard) = write_wait_notified().lock() {
+        guard.remove(&wait_key);
     }
     let evidence = task_results::capture(&root);
     if let Err(err) = crate::context_governance::check_auto_compact_before_send(
