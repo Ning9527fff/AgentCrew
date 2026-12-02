@@ -835,8 +835,6 @@ button { -webkit-tap-highlight-color: transparent; }
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 360px;
-  overflow-y: auto;
   padding-right: 2px;
   margin-bottom: 14px;
 }

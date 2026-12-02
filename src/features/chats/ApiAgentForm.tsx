@@ -13,7 +13,6 @@ interface Preset {
   name: string;
   protocol: "openai-chat" | "anthropic";
   baseUrl: string;
-  defaultModel: string;
 }
 
 const PRESETS: Preset[] = [
@@ -23,7 +22,6 @@ const PRESETS: Preset[] = [
     name: "OpenAI API",
     protocol: "openai-chat",
     baseUrl: "https://api.openai.com/v1",
-    defaultModel: "gpt-4.1",
   },
   {
     id: "deepseek",
@@ -31,7 +29,6 @@ const PRESETS: Preset[] = [
     name: "DeepSeek API",
     protocol: "openai-chat",
     baseUrl: "https://api.deepseek.com/v1",
-    defaultModel: "deepseek-reasoner",
   },
   {
     id: "openrouter",
@@ -39,7 +36,6 @@ const PRESETS: Preset[] = [
     name: "OpenRouter",
     protocol: "openai-chat",
     baseUrl: "https://openrouter.ai/api/v1",
-    defaultModel: "anthropic/claude-sonnet-4",
   },
   {
     id: "siliconflow",
@@ -47,7 +43,6 @@ const PRESETS: Preset[] = [
     name: "硅基流动",
     protocol: "openai-chat",
     baseUrl: "https://api.siliconflow.cn/v1",
-    defaultModel: "Qwen/Qwen3-235B-A22B",
   },
   {
     id: "anthropic",
@@ -55,7 +50,6 @@ const PRESETS: Preset[] = [
     name: "Claude API",
     protocol: "anthropic",
     baseUrl: "https://api.anthropic.com",
-    defaultModel: "claude-sonnet-4-5",
   },
   {
     id: "ollama",
@@ -63,7 +57,6 @@ const PRESETS: Preset[] = [
     name: "Ollama 本地",
     protocol: "openai-chat",
     baseUrl: "http://127.0.0.1:11434/v1",
-    defaultModel: "qwen2.5-coder:32b",
   },
   {
     id: "custom",
@@ -71,7 +64,6 @@ const PRESETS: Preset[] = [
     name: "",
     protocol: "openai-chat",
     baseUrl: "",
-    defaultModel: "",
   },
 ];
 
@@ -92,8 +84,9 @@ export default function ApiAgentForm({
   const [apiKey, setApiKey] = useState("");
   const [apiKeyHint, setApiKeyHint] = useState("");
   const [showKey, setShowKey] = useState(false);
-  const [defaultModel, setDefaultModel] = useState("gpt-4.1");
+  const [defaultModel, setDefaultModel] = useState("");
   const [models, setModels] = useState<string[]>([]);
+  const [hasTested, setHasTested] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState("");
   const [temperature, setTemperature] = useState("");
   const [maxContextTokens, setMaxContextTokens] = useState("128000");
@@ -120,6 +113,7 @@ export default function ApiAgentForm({
         setApiKeyHint(cfg.api_key_hint);
         setDefaultModel(cfg.default_model);
         setModels(cfg.models ?? []);
+        setHasTested(true);
         setSystemPrompt(cfg.system_prompt ?? "");
         setTemperature(cfg.temperature != null ? String(cfg.temperature) : "");
         setMaxContextTokens(String(cfg.max_context_tokens || 128000));
@@ -140,8 +134,9 @@ export default function ApiAgentForm({
     if (p.name) setDisplayName(p.name);
     setProtocol(p.protocol);
     setBaseUrl(p.baseUrl);
-    setDefaultModel(p.defaultModel);
+    setDefaultModel("");
     setModels([]);
+    setHasTested(false);
     setTestStatus(null);
     setError("");
   }
@@ -161,14 +156,15 @@ export default function ApiAgentForm({
         apiKey: apiKey.trim(),
       });
       setModels(res.models);
-      if (res.models.length > 0 && !defaultModel.trim()) {
+      setHasTested(true);
+      if (res.models.length > 0 && (!defaultModel.trim() || !res.models.includes(defaultModel.trim()))) {
         setDefaultModel(res.models[0]);
       }
       setTestStatus({
         ok: true,
         text: res.models.length
           ? `连接成功 · ${res.latency_ms}ms · 拉取到 ${res.models.length} 个模型`
-          : `连接成功 · ${res.latency_ms}ms（未返回模型列表，请手动填写模型 ID）`,
+          : `连接成功 · ${res.latency_ms}ms（未返回模型列表，请手动填写）`,
       });
     } catch (cause) {
       setTestStatus({ ok: false, text: String(cause) });
@@ -188,7 +184,7 @@ export default function ApiAgentForm({
       return;
     }
     if (!defaultModel.trim()) {
-      setError("请填写或选择一个默认模型 ID。");
+      setError("请先测试连接并选择要使用的模型。");
       return;
     }
     const parsedTemp = temperature.trim() === "" ? null : Number(temperature);
@@ -232,10 +228,12 @@ export default function ApiAgentForm({
     return <p className="dialog-intro">正在加载 API 成员配置…</p>;
   }
 
+  const showModelSelector = isEdit || hasTested;
+
   return (
     <form className="api-agent-form" onSubmit={e => void handleSubmit(e)}>
       <p className="dialog-intro api-form-intro">
-        接入 OpenAI 兼容或 Anthropic 接口作为工作台成员，可用于私聊、群聊讨论、代码评审与知识库问答。
+        接入 OpenAI 兼容或 Anthropic 接口作为纯对话与评审成员，参与私聊、群聊与知识库问答。
       </p>
 
       {!isEdit && (
@@ -277,10 +275,18 @@ export default function ApiAgentForm({
             id="api-protocol"
             className="text-input api-select"
             value={protocol}
-            onChange={e => setProtocol(e.target.value === "anthropic" ? "anthropic" : "openai-chat")}
+            onChange={e => {
+              setProtocol(e.target.value === "anthropic" ? "anthropic" : "openai-chat");
+              if (!isEdit) {
+                setHasTested(false);
+                setModels([]);
+                setDefaultModel("");
+                setTestStatus(null);
+              }
+            }}
           >
-            <option value="openai-chat">OpenAI Compatible (/chat/completions)</option>
-            <option value="anthropic">Anthropic Messages (/v1/messages)</option>
+            <option value="openai-chat">OpenAI 兼容</option>
+            <option value="anthropic">Anthropic</option>
           </select>
         </div>
       </div>
@@ -293,7 +299,15 @@ export default function ApiAgentForm({
           id="api-base-url"
           className="text-input"
           value={baseUrl}
-          onChange={e => setBaseUrl(e.target.value)}
+          onChange={e => {
+            setBaseUrl(e.target.value);
+            if (!isEdit && hasTested) {
+              setHasTested(false);
+              setModels([]);
+              setDefaultModel("");
+              setTestStatus(null);
+            }
+          }}
           placeholder="https://api.openai.com/v1"
         />
       </div>
@@ -304,7 +318,7 @@ export default function ApiAgentForm({
           <span>
             {isEdit && apiKeyHint
               ? `当前：${apiKeyHint}（留空保持不变）`
-              : "支持填 $ENV_VAR 引用环境变量（Ollama 可留空）"}
+              : "支持 $ENV_VAR（Ollama 可留空）"}
           </span>
         </label>
         <div className="api-input-with-action">
@@ -332,9 +346,9 @@ export default function ApiAgentForm({
           <span className={`api-model-status ${testStatus ? (testStatus.ok ? "ok" : "err") : ""}`}>
             {testStatus
               ? testStatus.text
-              : models.length > 0
+              : isEdit && models.length > 0
                 ? `已配置 ${models.length} 个可用模型`
-                : "尚未检测模型目录"}
+                : "请先测试连接以拉取可选模型"}
           </span>
           <button
             type="button"
@@ -342,41 +356,41 @@ export default function ApiAgentForm({
             disabled={testing || !desktop}
             onClick={() => void handleTest()}
           >
-            {testing ? "正在连接…" : models.length > 0 ? "重新拉取模型" : "测试连接并拉取模型"}
+            {testing ? "正在连接…" : showModelSelector ? "重新拉取模型" : "测试连接并拉取模型"}
           </button>
         </div>
 
-        {models.length > 0 && (
-          <div className="api-model-pills" role="group" aria-label="拉取到的模型">
-            {models.slice(0, 24).map(m => (
-              <button
-                key={m}
-                type="button"
-                className={`api-model-pill ${defaultModel.trim() === m ? "selected" : ""}`}
-                onClick={() => setDefaultModel(m)}
-              >
-                {m}
-              </button>
-            ))}
-          </div>
+        {showModelSelector && (
+          <>
+            {models.length > 0 && (
+              <div className="api-model-pills" role="group" aria-label="拉取到的模型">
+                {models.slice(0, 24).map(m => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`api-model-pill ${defaultModel.trim() === m ? "selected" : ""}`}
+                    onClick={() => setDefaultModel(m)}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="api-default-model-row">
+              <label className="field-label" htmlFor="api-default-model">
+                默认模型 ID <span>{models.length > 0 ? "可点选上方模型或手动调整" : "请手动填写模型 ID"}</span>
+              </label>
+              <input
+                id="api-default-model"
+                className="text-input api-mono-input"
+                value={defaultModel}
+                onChange={e => setDefaultModel(e.target.value)}
+                placeholder="例如：gpt-4.1 / deepseek-reasoner"
+              />
+            </div>
+          </>
         )}
-
-        <div className="api-default-model-row">
-          <label className="field-label" htmlFor="api-default-model">
-            默认模型 ID <span>可点上方模型或手动填写</span>
-          </label>
-          <input
-            id="api-default-model"
-            className="text-input api-mono-input"
-            value={defaultModel}
-            onChange={e => setDefaultModel(e.target.value)}
-            placeholder="例如：gpt-4.1 / deepseek-reasoner / qwen2.5-coder:32b"
-          />
-        </div>
-      </div>
-
-      <div className="api-cap-notice">
-        API 成员以 <strong>纯对话与评审模式</strong> 接入（不直接读写本地文件或执行终端命令），可正常参与群聊 <code>@</code> 协作、跨厂商复核与知识库检索。
       </div>
 
       <details className="runtime-details api-advanced-details">
@@ -438,7 +452,11 @@ export default function ApiAgentForm({
               取消
             </button>
           )}
-          <button type="submit" className="primary" disabled={saving || !desktop}>
+          <button
+            type="submit"
+            className="primary"
+            disabled={saving || !desktop || !defaultModel.trim()}
+          >
             {saving ? "正在保存…" : isEdit ? "保存修改" : "添加到工作台"}
           </button>
         </div>
