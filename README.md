@@ -1,70 +1,125 @@
+<div align="center">
+
+<img src="src-tauri/icons/128x128@2x.png" alt="AgentCrew" width="80" height="80" />
+
 # AgentCrew
 
-> 面向个人开发者的本地多 AI Agent 协作桌面工作台。
+**面向开发者的本地多 AI Agent 协作桌面工作台**
 
-**AgentCrew** 基于 Tauri 2、Rust 与 React 构建，是一个**可扩展的本地多 AI Agent 协作桌面工作台**。通过统一的 Provider Adapter 架构、通用自助配对机制与标准协议（如 ACP），它可以将你本机安装的各类 AI 编程 Agent 汇聚到同一个桌面界面中。无需在多个终端和客户端之间来回切换，即可在一个工作台内完成独立私聊、多 Agent 群聊分工协作、本地项目代码执行、技能调用、任务结果归档与 Token 配额监控。
+把本机安装的 **Codex、Claude Code、Gemini、DeepSeek** 等编程 Agent 汇聚到同一个桌面界面中，在一个工作台内完成独立私聊、多 Agent 群聊并行分工、实时工作日志追踪、Git Diff 审阅、本地知识库检索与 Token 配额监控。
+
+[![Latest Release](https://img.shields.io/github/v/release/Sun-0102/AgentCrew?style=flat-square&color=4f46e5)](https://github.com/Sun-0102/AgentCrew/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-1e293b?style=flat-square)](https://github.com/Sun-0102/AgentCrew/releases)
+[![Stack](https://img.shields.io/badge/built%20with-Tauri%202%20%C2%B7%20Rust%20%C2%B7%20React-0f172a?style=flat-square)](#本地开发与构建)
+[![License](https://img.shields.io/github/license/Sun-0102/AgentCrew?style=flat-square&color=10b981)](LICENSE)
+
+[下载安装](#下载安装与快速上手) · [界面与特性](#核心特性与界面一览) · [演示视频](#演示视频) · [支持的 Agent](#支持的-agent-与扩展性) · [本地开发](#本地开发与构建) · [文档导航](#文档导航)
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png" />
+  <img alt="AgentCrew 主工作台（自动适配 GitHub 浅色 / 暗黑主题）" src="docs/assets/hero-light.png" width="100%" />
+</picture>
+
+</div>
+
+---
 
 ## 演示视频
 
-https://github.com/user-attachments/assets/dd72248f-e0bc-4754-b251-dff7e4a18444
+https://github.com/user-attachments/assets/08a53d6e-db63-4e72-96a3-0ce67c249fa0
+
+> 按左侧栏从上到下完整演示全模块（61s · 含聚焦缩放特写）：对话与 `/` 斜杠技能 → 群聊多 Agent 并行协作、实时工作日志与内置 Git Diff 审阅 → 本地项目可折叠任务树 → 通用自助配对接入 → 后台定时任务中心 → 设置（本地知识库 LLM Wiki + 配额与用量看板 + 暗黑模式全景切换）。
 
 ---
 
-## 核心特性
+## 核心特性与界面一览
 
-### 1. 开放的多 Agent 接入与统一管理
-- **可扩展的 Provider Adapter 架构**：所有 Agent 运行时通过统一的 `ProviderAdapter` 接口接入，不绑定单一厂商；内置 **Codex、DeepSeek、Gemini、Claude Code** 适配，接入新的 CLI / SDK / ACP Agent 只需实现对应适配器即可扩展。
-- **通用自助配对（Self-Onboarding）**：点击左侧「接入」生成不绑定厂商的通用邀请提示词与 10 分钟有效配对码，发送给本机 Agent 即可通过回环 HTTP 自动识别身份、核验组件并完成接入；支持启动自动发现与并行探测、自动继承系统代理，并允许同一厂商创建多个独立实例。
-- **统一模型配置与默认偏好**：在输入框直接切换目标 Agent、模型、思考强度（Reasoning Effort）与速度档位（Service Tier），支持按私聊/群聊作用域保存默认配置。
+### 1. 多 Agent 群聊并行协作与实时工作日志
 
-### 2. 多 Agent 群聊协作与需求会话
-- **定向 `@` 与并行执行**：群内不加 `@` 时广播协商分工；`@Agent` 时定向投递；同时 `@` 多位成员时并行启动、互不阻塞。支持成员间通过 `agentcrew-dispatch` 结构化派发与自动接力验收，以及执行中随时插话（排队 / Steer 纠偏）与一键停止。
-- **多作用域独立会话**：私聊、本地项目工作区与群聊均支持创建、搜索、重命名、归档/恢复与删除多个独立会话；消息、摘要、任务与草稿按会话隔离。
-- **可控的上下文预算**：群内投递自动结合近期消息窗口、旧消息原文摘录与关键词历史检索，控制提示体积，避免长对话上下文无限膨胀。
-- **Tauri Event 实时推送与交互体验**：基于 Rust 后端主动推送的实时事件流同步流式输出与工具调用状态；支持消息引用回复、文本附件、图片上传与预览、Markdown/GFM 渲染、暗黑主题、侧边栏折叠与 `⌘B` / `Ctrl+B` 专注模式。
+- **左侧可折叠任务树**：对话、群聊与本地项目统一收口在左侧导航栏，支持按群组/项目折叠展开多会话，消息、草稿与上下文完全隔离。
+- **定向 `@` 与并行执行**：群内无 `@` 广播协商分工；`@` 多位成员并行启动、互不阻塞；同一本地工作区内的并发写任务自动串行保护，避免 Git 锁竞争。
+- **实时工作日志与修改文件卡片**：执行期间自动展开思考与工具调用日志并跟随滚动，实时显示已编辑文件数与增删行数，轮次结束后自动收起为精简摘要。
+- **精细化交互体验**：支持左侧对话轮次时间轴小地图、运行中随时切换模型或插话纠偏（Steer）、Codex 交互式提问卡片（`requestUserInput`）、`/` 斜杠组合调用本机技能、图片附件网格、文件引用卡片以及原生系统完成/审批通知。
 
-### 3. `/` 斜杠技能调用
-- 在私聊或群聊输入框输入 `/` 即可检索并调用本机技能，支持消息开头、正文空格、换行或常见标点之后输入（单条消息最多组合 8 个技能）。
-- 自动整合运行时原生技能（Codex `skills/list`、DeepSeek Harness SDK 技能目录）与本地技能目录（项目及用户目录下的 `.agents/skills`、`.codex/skills`、`.dsh/skills`，支持 `CODEX_HOME` / `DSH_HOME` 覆盖）。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/worklog-live-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/worklog-live-light.png" />
+  <img alt="多 Agent 并行执行与实时工作日志" src="docs/assets/worklog-live-light.png" width="100%" />
+</picture>
 
-### 4. Git 工作区闭环与任务复核
-- **内置 Git 面板与单轮 Diff 审阅**：支持可视化查看文件 Diff、Stage / Unstage / Discard、AI 自动生成提交信息、一键 Commit / Push / 切换分支 / 创建 Pull Request，以及按会话创建隔离的 **Git Worktree** 与单轮变更回退。
-- **任务结果与跨厂商复核**：按任务自动记录执行轮次、来源消息、工具调用明细及 Git 变更快照，支持导出 **Markdown / JSON** 并指派另一家 Agent 基于实际文件进行独立复核。
+### 2. 内置 Git Diff 审阅与跨厂商复核闭环
 
-### 5. 本地知识库（LLM Wiki）与定时任务
-- **本地知识库与 FTS5 检索**：支持接入本地 Markdown 知识库并建立 SQLite FTS5 全文索引；支持私聊默认知识库、单会话快速切换与显式引用，以及将高质量回复一键归档进知识库。
-- **定时任务调度**：支持按固定间隔、每日、每周或 Cron 表达式定时触发 Agent 任务，可隔离会话运行、查看历史执行记录，并支持扫描导入本机 Codex 定时任务。
+- **单轮代码变更与一键回退**：每轮修改自动生成变更卡片，点击「查看变更」即可在侧边抽屉审阅单栏/双栏 Diff，支持单轮变更回退、Stage / Unstage / Discard。
+- **完整 Git 工作流**：内置 AI 生成提交信息、一键 Commit / Push / 切换分支 / 创建 Pull Request，以及按会话隔离的 **Git Worktree**。
+- **跨厂商独立复核**：自动归档任务轮次、工具明细与代码快照，支持导出 **Markdown / JSON** 报告，并一键指派另一家 Agent 基于真实文件做独立审查。
 
-### 6. 配额与用量看板（Usage Dashboard）
-- 本地统计各 Agent、模型以及私聊/群聊维度的 Token 消耗（输入、输出、缓存节省）与预估费用。
-- 直观展示配额使用进度与重置倒计时，方便掌控多模型成本。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/git-diff-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/git-diff-light.png" />
+  <img alt="内置 Git Diff 审阅抽屉" src="docs/assets/git-diff-light.png" width="100%" />
+</picture>
 
-### 7. 本地优先与后台常驻
-- **后台独立调度**：由 Rust 后台调度循环驱动队列与任务执行，窗口隐藏或前端刷新不中断协作；支持系统托盘常驻、托盘菜单一键暂停/继续/彻底退出，退出时自动清理管理的子进程组。
-- **本地 SQLite 持久化与升级兼容**：全部会话、消息、任务结果、定时任务与知识库索引保存在本地 SQLite 数据库（当前 schema v28，开启 WAL，版本升级前自动 `VACUUM INTO` 备份），不依赖云端同步，不读取或复制原厂登录密钥。
+### 3. 配额与用量看板（Usage Dashboard）
+
+- **实时配额窗口**：直观展示 Codex 5 小时滚动限额、7 天配额进度与重置倒计时，避免关键时刻撞上限流。
+- **多厂商成本与缓存统计**：按 Agent、模型和私聊/群聊维度汇总 Token 消耗、Prompt 缓存命中率、缓存节省费用与折算成本。
+- **完整浅色 / 暗黑双主题**：全量适配工作台、代码块、表格、上下文用量条、Diff 抽屉与设置面板，支持一键切换与 `⌘B` / `Ctrl+B` 专注模式。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/usage-dashboard-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/usage-dashboard-light.png" />
+  <img alt="配额与用量看板" src="docs/assets/usage-dashboard-light.png" width="100%" />
+</picture>
+
+### 4. 更多工作台能力
+
+| 模块 | 说明 |
+| --- | --- |
+| **通用自助配对（Self-Onboarding）** | 启动自动探测本机组件，也可在「接入」生成 10 分钟配对码，发给同机 Agent 通过回环 HTTP 自动完成身份识别与核验；支持同一厂商多实例与系统代理继承。 |
+| **本地知识库（LLM Wiki）** | 接入本地 Markdown 知识库并建立 SQLite FTS5 全文索引；支持私聊默认绑定、单会话快速引用以及一键将高质量回复归档进知识库。 |
+| **定时任务调度** | 支持固定间隔、每日、每周或 Cron 定时触发 Agent 任务，隔离会话运行、留存历史记录，并可扫描导入本机 Codex 定时任务。 |
+| **本地优先与后台常驻** | Rust 后台驱动队列调度，关闭或隐藏窗口不中断执行；系统托盘一键暂停/继续/退出并自动清理子进程组；全量数据保存在本地 SQLite（schema v30，WAL 模式，升级前自动 `VACUUM INTO` 备份）。 |
 
 ---
 
-## Agent 适配与扩展性
+## 支持的 Agent 与扩展性
 
-AgentCrew 采用开放的适配器模式，不绑定特定厂商，也不托管或复制任何登录密钥，而是直接复用你本机已安装并登录的 Agent 运行组件。
-
-### 当前内置适配
+AgentCrew 采用开放的 `ProviderAdapter` 适配器架构，不绑定单一厂商，也**不托管或复制任何登录密钥**，直接复用本机已安装并登录的运行组件：
 
 | Agent | 接入协议 / 运行组件 | 登录与配置方式 | 核心能力 |
 | --- | --- | --- | --- |
-| **Codex** | `Codex App Server`（自动发现客户端内置组件或 `PATH` 中的 `codex` CLI） | 本机执行 `codex login` 或使用 Codex 桌面端登录态 | 流式回复、工具调用、会话恢复、交互审批、运行中纠偏、思考深度/速度档位 |
-| **DeepSeek** | `DeepSeek Harness SDK` | 在 DeepSeek Harness 中配置 API 凭证或环境变量 | 流式回复、默认工具集、私聊/群聊会话恢复、进程组取消 |
+| **Codex** | `Codex App Server`（自动发现客户端内置组件或 `PATH` 中的 `codex` CLI） | 本机执行 `codex login` 或复用 Codex 桌面端登录态 | 流式回复、工具调用、会话恢复、交互审批/提问卡片、运行中纠偏、思考深度/速度档位、原生上下文压缩 |
+| **Claude Code** | 本机 `claude` CLI（`stream-json` 协议） | 本机完成 Claude Code 登录配置 | 流式回复、工具调用、会话恢复、进程取消 |
 | **Gemini** | `Gemini CLI` 或 `Antigravity (agy)` 的 **ACP v1** 协议 | 本机完成 Gemini CLI / `agy` 登录配置 | 流式回复、工具事件、模型目录、会话恢复、交互审批 |
-| **Claude Code** | 本机 `claude` CLI（stream-json 协议） | 本机完成 Claude Code 登录配置 | 流式回复、工具调用、会话恢复、进程取消 |
+| **DeepSeek** | `DeepSeek Harness SDK` | 在 DeepSeek Harness 中配置 API 凭证或环境变量 | 流式回复、默认工具集、私聊/群聊会话恢复、进程组取消 |
 
-### 扩展更多 Agent
-
-对于本机使用的其他 AI 编程 Agent（例如 Claude Code 或其他支持 CLI / SDK / ACP 协议的工具），只需在 [`src-tauri/src/providers.rs`](src-tauri/src/providers.rs) 中实现 `ProviderAdapter` trait 并注册到 `BUILT_IN_DRIVERS`，即可无缝复用私聊、群聊协作、技能调用、任务归档与用量统计等全部工作台能力。
+如需接入其他兼容 CLI / SDK / ACP 协议的本地编程 Agent，只需在 [`src-tauri/src/providers.rs`](src-tauri/src/providers.rs) 中实现 `ProviderAdapter` trait 并注册到 `BUILT_IN_DRIVERS`，即可复用全部工作台能力。
 
 ---
 
-## 快速开始
+## 下载安装与快速上手
+
+### 直接下载安装包（推荐）
+
+前往 [GitHub Releases](https://github.com/Sun-0102/AgentCrew/releases/latest) 下载对应平台安装包：
+
+- **macOS**：Apple Silicon（`arm64`）与 Intel（`x64`）`.dmg` 安装包
+- **Windows**：`x64` NSIS `.exe` 安装包
+
+> 说明：当前安装包尚未配置商业代码签名；macOS 首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」中允许打开，或执行 `xattr -cr /Applications/AgentCrew.app`。
+
+### 三步开始协作
+
+1. **接入本机 Agent**：首次启动自动发现本机已安装的 Codex / Claude Code / Gemini / DeepSeek；也可点左侧「接入」复制配对提示词自助接入。
+2. **关联本地项目**：在左侧「项目」添加本地仓库目录，或创建「群聊」并绑定目标项目工作区。
+3. **开始协作与审阅**：直接发送消息协商分工，或 `@成员` 并行执行；输入 `/` 附加本机技能；完成后在右侧抽屉查看 Git Diff、发起跨厂商复核，并按 `⌘U` / `Ctrl+U` 查看用量看板。
+
+---
+
+## 本地开发与构建
 
 ### 环境要求
 
@@ -73,9 +128,9 @@ AgentCrew 采用开放的适配器模式，不绑定特定厂商，也不托管�
 - **Tauri 2 系统依赖**：
   - **macOS**：Xcode Command Line Tools（macOS 12.0+）
   - **Windows**：MSVC C++ 构建工具链与 WebView2（详见 [Tauri 官方前置要求](https://v2.tauri.app/start/prerequisites/)）
-- 至少安装并配置好一个上述支持的本地 Agent 运行组件
+- 本机至少安装并登录一个上述支持的 Agent 运行组件
 
-### 安装与开发运行
+### 启动与打包
 
 ```bash
 # 1. 安装前端依赖
@@ -83,66 +138,32 @@ npm ci
 
 # 2. 启动桌面开发版（首次运行会自动编译 Rust 后端）
 npm run desktop
-```
 
-> 说明：`npm run dev` 仅启动前端 Vite 预览，原生的目录选择、本地 SQLite 数据库及 Agent 进程管理需要通过 `npm run desktop` 在桌面环境中运行。
-
-### 构建安装包
-
-```bash
+# 3. 构建当前平台安装包（产物输出至 releases/）
 npm run desktop:build
 ```
 
-打包脚本 [`scripts/package-app.mjs`](scripts/package-app.mjs) 会按当前操作系统自动构建并将产物输出至 `releases/` 目录：
-- **macOS**：使用 [`src-tauri/tauri.macos.conf.json`](src-tauri/tauri.macos.conf.json) 构建 `AgentCrew.app` 与 `.dmg`
-- **Windows**：构建 NSIS 安装包 `.exe`（构建前请先关闭正在运行的 AgentCrew 窗口）
+> 说明：`npm run dev` 仅启动前端 Vite 预览，目录选择、SQLite 存储与 Agent 进程管理需通过 `npm run desktop` 运行。
 
-### 在 GitHub Actions 构建跨平台安装包
-
-工作流 [`.github/workflows/build-desktop.yml`](.github/workflows/build-desktop.yml) 已集成完整 CI 流程：
-- **质量门禁（`verify`）**：每次 Push、Pull Request、Tag 或手动触发时，自动执行 TypeScript 类型检查、前端单元测试与 Rust 单元测试。
-- **跨平台打包（`build`）**：验证通过后并行构建 macOS Apple Silicon（arm64）、macOS Intel（x64）与 Windows（x64）安装包并生成 `SHA256SUMS`。
-- **自动发布（`release`）**：推送 `v*` 标签时自动汇总产物并发布至 GitHub Release。
-
-> 说明：Windows / macOS 安装包尚未配置代码签名，对外分发前建议在目标平台实机验证安装、启动与 Agent 连接。
-
-### 常用研发命令
+### 常用研发与测试命令
 
 ```bash
 npm run check:ts      # TypeScript 类型检查
 npm run build         # TypeScript 类型检查 + 前端生产构建
 npm run check:rust    # Rust 后端编译检查
-npm run test:frontend # 运行前端单元测试
-npm run test:rust     # 运行 Rust 单元测试（不消耗模型额度）
+npm run test:frontend # 前端单元测试
+npm run test:rust     # Rust 单元测试（不消耗模型额度）
 npm test              # 运行前后端全部单元测试
 ```
 
-如需运行依赖本机真实运行组件的集成探针测试（注意：带实际对话的探针会消耗账号模型额度）：
-
-```bash
-cargo test --manifest-path src-tauri/Cargo.toml --lib installed_codex_probe -- --ignored --nocapture
-```
+GitHub Actions 工作流 [`.github/workflows/build-desktop.yml`](.github/workflows/build-desktop.yml) 已集成质量门禁（`verify`）、macOS arm64/x64 & Windows x64 跨平台打包（`build`）以及 `v*` 标签自动发布（`release`）。
 
 ---
 
-## 使用指南
+## 项目结构与文档导航
 
-1. **接入本机 Agent**
-   - 首次启动会自动探测本机已安装的运行组件。
-   - 也可点击左侧「接入」，复制通用邀请提示词发给同机 Agent，待其回调配对接口并完成核验后即可使用。
-2. **绑定本地工作空间**
-   - 独立私聊无需绑定项目即可直接对话；需要读写仓库代码时，在工作空间中选择本地目录，或在群聊「群设置」中关联/切换项目目录。
-3. **在群聊中协作**
-   - 创建群聊并选择多位 Agent 成员。
-   - 在群内按需求建立独立会话；直接发送消息广播分工，或使用 `@成员` 指定单个/多个成员并行执行。
-   - 输入 `/` 即可附加本机技能；执行期间可随时插话排队或点击停止取消任务。
-4. **查看结果与用量**
-   - 点击群聊右上角「任务结果」查看文件变更快照、工具调用日志、导出报告或发起另一家 Agent 复核。
-   - 打开用量看板查看各模型 Token 消耗、预估费用与额度重置倒计时。
-
----
-
-## 项目结构
+<details>
+<summary>展开查看完整项目目录结构</summary>
 
 ```text
 AgentCrew/
@@ -150,12 +171,12 @@ AgentCrew/
 │   ├── Workbench.tsx                  # 主工作台布局、侧边栏与视图切换
 │   ├── components/                    # 通用组件（Avatar、Dialog、Icon）
 │   └── features/
-│       ├── chats/                     # 聊天舞台、群/私聊/项目会话、@提及、模型配置、技能、工作日志与 Diff 抽屉
-│       ├── git/                       # Git 变更面板、Worktree、Commit/Push/PR
+│       ├── chats/                     # 聊天舞台、可折叠会话树、时间轴小地图、工作日志、Diff 卡片与交互审批
+│       ├── git/                       # Git 变更抽屉、Worktree、Commit/Push/PR
 │       ├── projects/                  # 本地项目工作空间管理
 │       ├── schedules/                 # 定时任务管理与执行记录
 │       ├── usage/                     # Token 用量与配额看板
-│       └── wiki/                      # 本地知识库配置、检索选择与归档弹窗
+│       └── wiki/                      # 本地知识库配置、FTS5 检索与归档弹窗
 ├── src-tauri/                         # Tauri 2 + Rust 后端
 │   ├── src/
 │   │   ├── providers.rs               # 统一 ProviderAdapter 注册与能力抽象
@@ -165,7 +186,7 @@ AgentCrew/
 │   │   ├── groups.rs / group_sessions.rs / private_sessions.rs / project_sessions.rs
 │   │   │                              # 多作用域会话与群组管理
 │   │   ├── collaboration.rs / group_context.rs / chat_queue.rs
-│   │   │                              # 群内调度队列、结构化派发接力与上下文预算
+│   │   │                              # 群内调度队列、工作区写锁串行化与上下文预算
 │   │   ├── events.rs                  # Tauri Event 实时增量事件推送
 │   │   ├── git.rs / task_results.rs   # Git Worktree/Diff/PR、单轮快照回退与任务归档
 │   │   ├── schedules.rs               # 定时任务调度与 Codex 定时任务导入
@@ -175,34 +196,16 @@ AgentCrew/
 │   │   ├── process.rs / lifecycle.rs  # 跨平台进程组管理、代理继承与托盘生命周期
 │   │   ├── storage/                   # SQLite 存储层与自动迁移备份
 │   │   └── commands/                  # Tauri IPC 命令入口
-│   ├── migrations/                    # SQLite 增量迁移脚本（001 ~ 028）
+│   ├── migrations/                    # SQLite 增量迁移脚本（001 ~ 030）
 │   ├── tauri.conf.json                # 通用 / Windows Tauri 配置
 │   └── tauri.macos.conf.json          # macOS 打包配置
 ├── tests/                             # 前端与路由单元测试
 ├── scripts/
 │   └── package-app.mjs                # 跨平台打包与产物归集脚本
-└── docs/                              # 产品需求、架构设计、协作协议与验收记录
+└── docs/                              # 产品需求、架构设计、媒体资源与验收记录
 ```
 
----
-
-## 路线图（Roadmap）
-
-下一阶段将重点围绕**稳定性、工程重构与多端扩展**持续演进：
-
-- **工程架构收口与性能加固**
-  - 持续拆分高复杂度前后端模块，引入 SQLite 连接复用以降低多 Agent 并发写入的锁竞争。
-  - 补齐端到端桌面集成测试与代码签名分发流程。
-- **更多 Agent 生态与协议适配**
-  - 扩展更多兼容 ACP / CLI 协议的本地编程 Agent 适配器与可视化诊断能力。
-- **可选多端同步与团队协作预研**
-  - 按需推进 PostgreSQL 可选后端迁移方案，支持个人多设备数据共享（详见 [多端数据共享迁移方案](docs/09-PostgreSQL多端数据共享迁移方案.md)）。
-
----
-
-## 文档导航
-
-更多产品设计、架构细节与历史验收记录请参阅 `docs/` 目录：
+</details>
 
 | 文档 | 说明 |
 | --- | --- |
@@ -214,15 +217,25 @@ AgentCrew/
 | [界面设计](docs/06-界面设计.md) | 聊天工作台与交互设计说明 |
 | [Agent 自助接入与持续协作方案](docs/08-Agent自助接入与持续协作改进方案.md) | 通用配对、动态成员实例与后台调度设计 |
 | [PostgreSQL 多端数据共享方案](docs/09-PostgreSQL多端数据共享迁移方案.md) | 后续多端数据共享架构预研 |
+| [知识库与 LLM Wiki 接入设计](docs/11-知识库与LLMWiki接入设计.md) | 本地知识库 FTS5 索引、绑定与归档机制 |
+| [多 Agent 协作体验升级与按需委派方案](docs/12-多Agent协作体验升级与按需委派设计方案.md) | 协作体验升级、任务委派与上下文控制设计 |
 | [验收记录目录](docs/verification/) | 各功能阶段的实测与验收日志 |
+
+---
+
+## 路线图（Roadmap）
+
+- **工程架构与性能加固**：持续拆分前后端高复杂度模块，优化 SQLite 并发读写性能，补齐端到端集成测试与代码签名分发流程。
+- **更多 Agent 生态适配**：扩展更多兼容 ACP / CLI 协议的本地编程 Agent 适配器与可视化诊断能力。
+- **可选多端同步预研**：按需推进 PostgreSQL 可选后端迁移，支持个人多设备数据共享（详见 [多端数据共享迁移方案](docs/09-PostgreSQL多端数据共享迁移方案.md)）。
 
 ---
 
 ## 数据与安全说明
 
-- **数据归属本地**：数据库、附件缓存与任务证据全部保存在本机 Tauri 应用数据目录中，项目源码始终保留在你选择的原始目录内。
+- **数据归属本地**：数据库、附件缓存与任务证据全部保存在本机 Tauri 应用数据目录中，项目源码始终留在原始目录。
 - **凭证隔离**：AgentCrew 不读取、存储或转发任何厂商的 API Key 或登录凭据，认证完全交由对应 Agent 原生运行组件处理。
-- **权限边界**：工作目录约束不等同于完整的操作系统级沙箱隔离；Agent 执行命令与文件写入行为受对应运行时策略控制，请在执行高风险操作前确认工作区状态并做好 Git 版本管理。
+- **权限边界**：工作目录约束不等同于操作系统级沙箱；Agent 的命令执行与文件写入受对应运行时策略控制，执行高风险操作前请做好 Git 版本管理。
 
 ---
 
