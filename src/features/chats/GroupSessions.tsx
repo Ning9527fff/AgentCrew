@@ -4,6 +4,7 @@ import Avatar from "../../components/Avatar";
 import Icon from "../../components/Icon";
 import Dialog from "../../components/Dialog";
 import { clock, deleteGroupSession, deletePrivateSession, deleteProjectSession, saveGroupSession, savePrivateSession, saveProjectSession, taskLabels, type Group, type GroupSession, type PrivateSession, type ProjectSession } from "./api";
+import { formatReplyPreview } from "./replyPreview";
 import type { Project } from "../projects/api";
 
 export type ChatSession = GroupSession | PrivateSession | ProjectSession;
@@ -573,8 +574,15 @@ function draftKey(session: ChatSession) {
 
 function preview(session: ChatSession) {
   const key = draftKey(session);
-  try { const draft = localStorage.getItem(`ai-gent.draft.${key}`); if (draft) return `草稿 · ${draft}`; } catch { /* The composer reports storage failures. */ }
-  return session.status && ["running", "paused", "cancelling"].includes(session.status) ? taskLabels[session.status] : session.preview ?? "等待第一条消息";
+  try {
+    const draft = localStorage.getItem(`ai-gent.draft.${key}`);
+    if (draft) return `草稿 · ${formatReplyPreview(draft, 90) || draft.trim()}`;
+  } catch { /* The composer reports storage failures. */ }
+  if (session.status && ["running", "paused", "cancelling"].includes(session.status)) {
+    return taskLabels[session.status];
+  }
+  const cleaned = session.preview ? formatReplyPreview(session.preview, 96) : "";
+  return cleaned || "等待第一条消息";
 }
 
 export function GroupSidebarList({ groups, projects, selectedId, onSelect, onSettings, onDelete }: { groups: Group[]; projects: Project[]; selectedId?: string; onSelect: (id: string) => void; onSettings: (group: Group) => void; onDelete: (group: Group) => void }) {
@@ -592,7 +600,7 @@ export function GroupSidebarList({ groups, projects, selectedId, onSelect, onSet
   }, [menu]);
   const target = groups.find(g => g.id === menu?.id);
   return <div className="group-sidebar-list">{groups.map(g => <div className={`group-sidebar-row ${g.id === selectedId ? "active" : ""}`} key={g.id}>
-    <button className="group-sidebar-select" aria-pressed={g.id === selectedId} onClick={() => { setMenu(null); onSelect(g.id); }}><Avatar agent="group" /><span className="group-sidebar-copy"><strong title={g.name}>{g.name}</strong><small>{g.project_id ? `关联项目 · ${projects.find(p => p.id === g.project_id)?.name ?? "本地项目"}` : "未关联项目 · 群专用目录"}</small></span><span className="group-sidebar-count">{g.session_count ?? 1}</span></button>
+    <button className="group-sidebar-select" aria-pressed={g.id === selectedId} onClick={() => { setMenu(null); onSelect(g.id); }}><Avatar agent="group" label={g.name} /><span className="group-sidebar-copy"><strong title={g.name}>{g.name}</strong><small>{g.project_id ? `关联项目 · ${projects.find(p => p.id === g.project_id)?.name ?? "本地项目"}` : "未关联项目 · 群专用目录"}</small></span><span className="group-sidebar-count">{g.session_count ?? 1}</span></button>
     <button className="group-row-menu" aria-label={`${g.name}的群操作`} title="群操作" aria-expanded={menu?.id === g.id} aria-controls={menu?.id === g.id ? "group-row-actions" : undefined} onClick={e => { triggerRef.current = e.currentTarget; const rect = e.currentTarget.getBoundingClientRect(); setMenu(menu?.id === g.id ? null : { id: g.id, top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 110)), left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)) }); }}><Icon name="more" size={16} /></button>
   </div>)}{menu && target && createPortal(<div id="group-row-actions" className="session-actions session-row-actions" ref={menuRef} style={{ top: menu.top, left: menu.left }} aria-label="群操作"><button onClick={() => { setMenu(null); onSettings(target); }}>群设置</button><hr /><button className="destructive-action" onClick={() => { setMenu(null); onDelete(target); }}>删除群</button></div>, document.body)}</div>;
 }
@@ -606,13 +614,13 @@ export function GroupHub({ groups, projects, onSelect, onCreate }: { groups: Gro
     <p className="hub-subtitle">选择一个群，与成员围绕不同需求展开会话。</p>
     <label className="hub-search"><Icon name="search" /><input aria-label="搜索群聊" placeholder="搜索群名称或关联项目" value={query} onChange={e => setQuery(e.target.value)} /></label>
     <div className="hub-table-heading"><span>群聊</span><span>成员</span><span>进行中的会话</span><span /></div>
-    <div>{filtered.map(group => <button className="hub-group" key={group.id} onClick={() => onSelect(group)} aria-label={`进入${group.name}`}><span className="hub-name"><Avatar agent="group" /><span><strong>{group.name}</strong><small>{group.project_id ? `关联项目 · ${projectName(group)}` : "未关联项目 · 群专用目录"}</small></span></span><span className="hub-members">{group.members.map(id => <Avatar agent={id} key={id} small />)}<Avatar agent="me" small /></span><span className="hub-number">{group.session_count ?? 1} 个会话</span><span className="hub-enter">进入群聊<Icon name="right" size={15} /></span></button>)}</div>
+    <div>{filtered.map(group => <button className="hub-group" key={group.id} onClick={() => onSelect(group)} aria-label={`进入${group.name}`}><span className="hub-name"><Avatar agent="group" label={group.name} /><span><strong>{group.name}</strong><small>{group.project_id ? `关联项目 · ${projectName(group)}` : "未关联项目 · 群专用目录"}</small></span></span><span className="hub-members">{group.members.map(id => <Avatar agent={id} key={id} small />)}<Avatar agent="me" small /></span><span className="hub-number">{group.session_count ?? 1} 个会话</span><span className="hub-enter">进入群聊<Icon name="right" size={15} /></span></button>)}</div>
     {!filtered.length && <div className="hub-empty">{query ? "没有找到相关群聊" : "还没有协作群，创建一个开始讨论吧。"}</div>}
     <div className="hub-footer"><Icon name="shield" size={16} />同一个群共享成员与项目，每个会话保留独立上下文。</div>
   </div></section>;
 }
 
-export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDraft = false, canCreate = true, loading, saving, unreadByConversation, searchPlaceholder = "搜索本群会话", bottomNote = "会话独立 · 项目共享", onSelect, onCreate, onRename, onArchive, onDelete, onCollapse, resizing, onResizeStart, onResizeReset }: { sessions: T[]; selected?: T; isDraft?: boolean; canCreate?: boolean; loading: boolean; saving: boolean; unreadByConversation?: Record<string, "completed" | "failed" | "attention">; searchPlaceholder?: string; bottomNote?: string; onSelect: (session: T) => void; onCreate: () => void; onRename: (session: T, nextName: string) => Promise<void>; onArchive: (session: T) => void; onDelete: (session: T) => void; onCollapse?: () => void; resizing?: boolean; onResizeStart?: (event: ReactMouseEvent<HTMLDivElement>) => void; onResizeReset?: () => void }) {
+export function SessionSidebar<T extends ChatSession>({ title = "会话", sessions, selected, isDraft = false, canCreate = true, loading, saving, unreadByConversation, searchPlaceholder = "搜索本群会话", bottomNote = "会话独立 · 项目共享", onSelect, onCreate, onRename, onArchive, onDelete, onCollapse, resizing, onResizeStart, onResizeReset }: { title?: string; sessions: T[]; selected?: T; isDraft?: boolean; canCreate?: boolean; loading: boolean; saving: boolean; unreadByConversation?: Record<string, "completed" | "failed" | "attention">; searchPlaceholder?: string; bottomNote?: string; onSelect: (session: T) => void; onCreate: () => void; onRename: (session: T, nextName: string) => Promise<void>; onArchive: (session: T) => void; onDelete: (session: T) => void; onCollapse?: () => void; resizing?: boolean; onResizeStart?: (event: ReactMouseEvent<HTMLDivElement>) => void; onResizeReset?: () => void }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"active" | "scheduled" | "archived">(
     selected?.archived ? "archived" : selected?.is_scheduled ? "scheduled" : "active",
@@ -693,9 +701,14 @@ export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDr
   const menuSession = filtered.find(s => s.id === menu?.id);
   const menuBusy = !!menuSession?.status && ["running", "paused", "cancelling"].includes(menuSession.status);
   return <aside className="group-session-sidebar" aria-label="会话列表">
-    <div className="session-heading"><h2>会话 <span className="session-count">{activeCount}</span></h2>{onCollapse ? <button type="button" className="sidebar-collapse-btn" title="收起会话列表" aria-label="收起会话列表" onClick={onCollapse}><Icon name="chevronsLeft" size={15} /></button> : <Icon name="chat" size={18} />}</div>
-    {canCreate && <button className="session-new" onClick={onCreate}><Icon name="plus" size={18} />新建会话</button>}
-    <label className="session-search"><Icon name="search" size={15} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder={searchPlaceholder} aria-label={searchPlaceholder} /></label>
+    <div className="session-heading">
+      <h2><span className="session-heading-title" title={title}>{title}</span><span className="session-count">{activeCount}</span></h2>
+      <div className="session-heading-actions">
+        {canCreate && <button type="button" className="session-new-compact" onClick={onCreate} title="新建会话"><Icon name="plus" size={14} /><span>新建</span></button>}
+        {onCollapse && <button type="button" className="sidebar-collapse-btn" title="收起会话列表" aria-label="收起会话列表" onClick={onCollapse}><Icon name="chevronsLeft" size={15} /></button>}
+      </div>
+    </div>
+    <label className="session-search"><Icon name="search" size={14} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder={searchPlaceholder} aria-label={searchPlaceholder} /></label>
     <div className="session-filters">
       <button className={filter === "active" ? "active" : ""} aria-pressed={filter === "active"} onClick={() => setFilter("active")}>进行中</button>
       {(scheduledCount > 0 || filter === "scheduled") && (
@@ -707,9 +720,10 @@ export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDr
       {showDraftRow && (
         <div className="session-row active is-draft" aria-current="page">
           <div className="session-select">
-            <span className="session-icon"><Icon name="plus" size={15} /></span>
             <span className="session-copy">
-              <strong>新会话</strong>
+              <span className="session-row-top">
+                <strong><span className="session-inline-icon"><Icon name="plus" size={13} /></span>新会话</strong>
+              </span>
               <small>发送首条消息后自动命名</small>
             </span>
           </div>
@@ -717,10 +731,10 @@ export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDr
       )}
       {filtered.map(session => {
         const isEditing = editingId === session.id;
-        return <div className={`session-row ${selected?.id === session.id ? "active" : ""}`} key={session.id}>
+        const isMenuOpen = menu?.id === session.id;
+        return <div className={`session-row ${selected?.id === session.id ? "active" : ""} ${isMenuOpen ? "menu-open" : ""}`} key={session.id}>
           {isEditing ? (
             <div className="session-select is-editing">
-              <span className="session-icon"><Icon name={session.is_scheduled ? "clock" : "chat"} size={15} /></span>
               <span className="session-copy">
                 <input
                   ref={editingInputRef}
@@ -747,12 +761,20 @@ export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDr
             </div>
           ) : (
             <button className="session-select" aria-pressed={selected?.id === session.id} onClick={() => { setMenu(null); onSelect(session); }} onDoubleClick={() => { if (!saving) startInlineRename(session); }}>
-              <span className="session-icon"><Icon name={session.is_scheduled ? "clock" : "chat"} size={15} /></span>
-              <span className="session-copy"><strong title={`${session.name}（双击可重命名）`}>{unreadByConversation?.[session.id] && <span className={`session-unread-dot is-${unreadByConversation[session.id]}`} aria-label="有未读完成结果" />}{session.name}</strong><small>{preview(session)}</small></span>
-              <time>{time(session.updated_at ?? session.created_at)}</time>
+              <span className="session-copy">
+                <span className="session-row-top">
+                  <strong title={`${session.name}（双击可重命名）`}>
+                    {unreadByConversation?.[session.id] && <span className={`session-unread-dot is-${unreadByConversation[session.id]}`} aria-label="有未读完成结果" />}
+                    {session.is_scheduled && <span className="session-inline-icon" title="定时任务会话"><Icon name="clock" size={12} /></span>}
+                    <span className="session-title-text">{session.name}</span>
+                  </strong>
+                  <time>{time(session.updated_at ?? session.created_at)}</time>
+                </span>
+                <small>{preview(session)}</small>
+              </span>
             </button>
           )}
-          <button className="session-row-menu" aria-label={`${session.name}的操作`} aria-expanded={menu?.id === session.id} disabled={saving || isEditing} onClick={e => { menuTrigger.current = e.currentTarget; const rect = e.currentTarget.getBoundingClientRect(); setMenu(menu?.id === session.id ? null : { id: session.id, top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 160)), left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)) }); }}><Icon name="more" size={16} /></button>
+          <button className="session-row-menu" aria-label={`${session.name}的操作`} aria-expanded={isMenuOpen} disabled={saving || isEditing} onClick={e => { menuTrigger.current = e.currentTarget; const rect = e.currentTarget.getBoundingClientRect(); setMenu(menu?.id === session.id ? null : { id: session.id, top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 160)), left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)) }); }}><Icon name="more" size={15} /></button>
         </div>;
       })}
       {loading ? <p className="session-empty" role="status">正在读取会话…</p> : !filtered.length && !showDraftRow && <p className="session-empty">{query ? "没有找到相关会话" : filter === "archived" ? "还没有归档会话" : filter === "scheduled" ? "还没有定时任务会话" : "还没有会话，创建一个吧"}</p>}
