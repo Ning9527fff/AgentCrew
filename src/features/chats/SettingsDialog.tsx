@@ -209,21 +209,6 @@ export default function SettingsDialog({
     usageData.agents.some(a => a.quotaExhaustedRecent) ||
     usageData.codexLimits.windows.some(w => w.remainingPercent <= 20);
 
-  const runtimePaths: { id: string; label: string; version: string | null; executable: string }[] = [];
-  for (const member of activeMembers) {
-    const liveProbe = probes[member.id];
-    const disc = discoveryByProvider.get(member.provider_kind);
-    const executable = liveProbe?.executable ?? disc?.executable ?? member.executable_path ?? null;
-    if (executable) {
-      runtimePaths.push({
-        id: member.id,
-        label: member.name,
-        version: formatVersion(liveProbe?.version ?? disc?.version ?? member.runtime_version),
-        executable,
-      });
-    }
-  }
-
   async function toggleEnabled(agent: Agent) {
     try {
       await invoke("agent_update", { agent: agent.id, enabled: !agent.enabled, revoke: false });
@@ -850,18 +835,6 @@ export default function SettingsDialog({
                     })}
                   </div>
                 </>
-              )}
-
-              {(runtimePaths.length > 0 || info) && (
-                <details className="runtime-details">
-                  <summary>运行环境与本地数据位置</summary>
-                  {runtimePaths.map(item => (
-                    <code key={item.id}>
-                      {item.label}{item.version ? ` (${item.version})` : ""}: {item.executable}
-                    </code>
-                  ))}
-                  {info && <code>DB: {info.database_path}</code>}
-                </details>
               )}
             </>
           )}
