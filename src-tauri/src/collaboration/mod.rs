@@ -263,6 +263,76 @@ pub fn start(
     )
 }
 
+fn is_retryable_startup_error(error: &str) -> bool {
+    error.starts_with("无法启动 Codex App Server")
+        || error.starts_with("无法启动 DeepSeek Harness SDK")
+        || error.starts_with("无法启动 Gemini CLI ACP")
+        || error.starts_with("无法启动 Gemini / Antigravity ACP")
+        || error.starts_with("启动 Claude Code 失败")
+}
+
+fn strip_leading_member_mention<'a>(store: &Store, group: &str, text: &'a str) -> &'a str {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('@') {
+        return trimmed;
+    }
+    let Ok(group_info) = store.group(group) else {
+        return trimmed;
+    };
+    let Ok(mut targets) = crate::agents::mention_targets(store, &group_info.members) else {
+        return trimmed;
+    };
+    // Match longer display names first so "@Claude Code 停止" strips the full mention before "@Claude".
+    targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    for (label, _) in &targets {
+        if trimmed
+            .get(..label.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
+        {
+            let rest = &trimmed[label.len()..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return rest.trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn is_stop_command(store: &Store, group: &str, text: &str) -> bool {
+    let command = strip_leading_member_mention(store, group, text);
+    matches!(
+        command.trim_end_matches(['。', '！', '!', '.']),
+        "停止" | "停止执行" | "停止任务" | "停止协作" | "取消任务" | "stop" | "cancel"
+    )
+}
+
+fn review_counterparty_label(store: &Store, group: &str, recipient: &str) -> String {
+    let Ok(members) = store.group(group).map(|g| g.members) else {
+        return "原执行者".to_owned();
+    };
+    let others: Vec<String> = members
+        .into_iter()
+        .filter(|id| id != recipient)
+        .map(|id| {
+            crate::agents::mention_targets(store, std::slice::from_ref(&id))
+                .ok()
+                .and_then(|targets| {
+                    targets
+                        .into_iter()
+                        .next()
+                        .map(|(label, _)| label.trim_start_matches('@').to_owned())
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or(id)
+        })
+        .collect();
+    if others.is_empty() {
+        "原执行者".to_owned()
+    } else {
+        others.join("、")
+    }
+}
+
 pub fn start_instances(
     app: &tauri::AppHandle,
     store: &Store,
@@ -279,18 +349,7 @@ pub fn start_instances(
     store.validate_group_target(group, first)?;
     store.ensure_session_open(group)?;
     let previous = latest(store, group)?;
-    let command = text.trim();
-    let command = command
-        .split_once(char::is_whitespace)
-        .filter(|(name, _)| {
-            name.eq_ignore_ascii_case("@Codex") || name.eq_ignore_ascii_case("@DeepSeek")
-        })
-        .map(|(_, body)| body.trim())
-        .unwrap_or(command);
-    if matches!(
-        command.trim_end_matches(['。', '！', '!', '.']),
-        "停止" | "停止执行" | "停止任务" | "停止协作" | "取消任务" | "stop" | "cancel"
-    ) {
+    if is_stop_command(store, group, text) {
         store.connect()?.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'user',?3,?4)",params![group,uuid::Uuid::new_v4().to_string(),text,first]).map_err(|e|e.to_string())?;
         if let Some(current) = previous
             .as_ref()
@@ -714,10 +773,7 @@ fn tick_member(
     connection.execute("UPDATE group_tasks SET turn_count=turn_count+1,workspace_path=COALESCE(workspace_path,?2),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![current.id,root]).map_err(|e|e.to_string())?;
     connection.execute("UPDATE agent_attempts SET phase='launching' WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected') AND phase='reserved'",params![current.id,current.current_agent]).map_err(|e|e.to_string())?;
     if let Err(error) = send(&current, &prompt) {
-        if error.starts_with("无法启动 Codex App Server")
-            || error.starts_with("无法启动 DeepSeek Harness SDK")
-            || error.starts_with("无法启动 Gemini CLI ACP")
-        {
+        if is_retryable_startup_error(&error) {
             finish_attempt(store, &current, "failed", Some(&error))?;
             task_results::finish(store, &current, "failed")?;
             let retry: u32=connection.query_row("SELECT retry_count FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected'",params![current.id,current.current_agent],|r|r.get(0)).map_err(|e|e.to_string())?;
@@ -800,11 +856,7 @@ pub fn control(
             let mut connection = store.connect()?;
             let tx = connection.transaction().map_err(|e| e.to_string())?;
             let message = uuid::Uuid::new_v4().to_string();
-            let other = if recipient == "codex" {
-                "DeepSeek"
-            } else {
-                "Codex"
-            };
+            let other = review_counterparty_label(store, group, recipient);
             let request = format!("@{recipient} 请独立复核本任务最近的执行结果。先通过文件工具读取实际文件，对照用户目标、已有交接和工具记录，报告：读取过的文件路径；具体问题及位置、依据；已检查和未验证的内容；需要执行者继续处理的事项。本次指派给 {recipient} 的复核轮只读检查，不修改文件，不主动运行测试或调用其他模型，不提交或发布。不要将对方的结论当成验证结果，没有足够依据时明确说明。需要修正时列出交给 {other} 的具体问题，等待用户另行指派；本条只由你处理，不主动交接。" );
             tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'user',?3,?4)", params![group,message,request,recipient]).map_err(|e|e.to_string())?;
             tx.execute("INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,generation) VALUES(?1,?2,?3,?4,?5,(SELECT generation FROM group_tasks WHERE id=?1))",params![current.id,message,recipient,model,request]).map_err(|e|e.to_string())?;

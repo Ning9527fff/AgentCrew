@@ -410,3 +410,53 @@ fn structured_dispatch_pauses_at_hop_limit() {
     assert_eq!(task(&store, "task").unwrap().status, "paused");
     assert_eq!(latest(&store, &group).unwrap().unwrap().queued_count, 0);
 }
+
+#[test]
+fn retryable_startup_errors_cover_all_providers() {
+    assert!(is_retryable_startup_error("无法启动 Codex App Server：ENOENT"));
+    assert!(is_retryable_startup_error("无法启动 DeepSeek Harness SDK"));
+    assert!(is_retryable_startup_error("无法启动 Gemini CLI ACP：timeout"));
+    assert!(is_retryable_startup_error(
+        "无法启动 Gemini / Antigravity ACP：请检查本机安装及权限。"
+    ));
+    assert!(is_retryable_startup_error("启动 Claude Code 失败：permission denied"));
+    assert!(!is_retryable_startup_error("模型返回参数错误"));
+}
+
+#[test]
+fn stop_command_and_review_counterparty_support_all_group_members() {
+    let (dir, store, _group) = fixture();
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "INSERT OR IGNORE INTO agents(id,display_name,provider_kind,runtime_kind,registration_state,availability,enabled,source,runtime_version,executable_path,capabilities,error)
+             VALUES('claude','Claude Code','claude','cli','active','available',1,'auto','','','',''),
+                   ('gemini','Gemini','gemini','acp','active','available',1,'auto','','','','');
+             UPDATE agents SET enabled=1,registration_state='active' WHERE id IN ('claude','gemini');",
+        )
+        .unwrap();
+    let multi = store
+        .create_group_in(
+            "多厂商群",
+            vec![
+                "claude".to_owned(),
+                "gemini".to_owned(),
+                "codex".to_owned(),
+            ],
+            None,
+            &dir.path().join("groups"),
+        )
+        .unwrap();
+    assert!(is_stop_command(&store, &multi.id, "停止"));
+    assert!(is_stop_command(&store, &multi.id, "@Claude Code 停止"));
+    assert!(is_stop_command(&store, &multi.id, "@claude 停止"));
+    assert!(is_stop_command(&store, &multi.id, "@Gemini 停止协作！"));
+    assert!(is_stop_command(&store, &multi.id, "@Codex cancel."));
+    assert!(!is_stop_command(&store, &multi.id, "@Claude 请停止旧服务的日志输出"));
+
+    let label = review_counterparty_label(&store, &multi.id, "claude");
+    assert!(!label.contains("claude") && !label.contains("Claude"));
+    assert!(label.contains("Gemini") || label.contains("gemini"));
+    assert!(label.contains("Codex") || label.contains("codex"));
+}
