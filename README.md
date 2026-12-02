@@ -6,7 +6,7 @@
 
 **面向开发者的本地多 AI Agent 协作桌面工作台**
 
-把本机安装的 **Codex、Claude Code、Gemini、DeepSeek** 等编程 Agent 汇聚到同一个桌面界面中，在一个工作台内完成独立私聊、多 Agent 群聊并行分工、实时工作日志追踪、Git Diff 审阅、本地知识库检索与 Token 配额监控。
+把本机安装的 **Codex、Claude Code、Gemini、DeepSeek** 以及自定义 **OpenAI 兼容 API 成员**汇聚到同一个桌面界面中，在一个工作台内完成独立私聊、多 Agent 群聊并行分工、实时工作日志追踪、Git Diff 审阅、本地知识库检索与 Token 配额监控。
 
 [![Latest Release](https://img.shields.io/github/v/release/Sun-0102/AgentCrew?style=flat-square&color=4f46e5)](https://github.com/Sun-0102/AgentCrew/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-1e293b?style=flat-square)](https://github.com/Sun-0102/AgentCrew/releases)
@@ -37,7 +37,18 @@ https://github.com/user-attachments/assets/08a53d6e-db63-4e72-96a3-0ce67c249fa0
 
 ## 核心特性与界面一览
 
-### 1. 多 Agent 群聊并行协作与实时工作日志
+### 1. 精简工作台、单 Agent 专注模式与独立会话管理
+
+- **工作台全局视角 + 两栏专注切换**：默认进入「工作台」一览所有私聊 Agent、自定义 API 成员与协作群；点击最左栏任意 Agent 自动收起工作台进入两栏宽屏专注模式，导航高亮严格互斥，随时按 `⌘B` / `Ctrl+B` 切换沉浸视图。
+- **高信噪比会话侧栏**：轻量 `+ 新建` 入口、胶囊分段筛选（进行中 / 定时 / 已归档）、自动清洗预览中的裸露 Markdown 符号、悬停原位浮现操作菜单，以及协作群差异化首字头像，全量同步浅色与暗黑双主题。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workbench-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workbench-light.png" />
+  <img alt="AgentCrew 新版工作台与精修会话侧栏（浅色 / 暗黑双主题）" src="docs/assets/workbench-light.png" width="100%" />
+</picture>
+
+### 2. 多 Agent 群聊并行协作与实时工作日志
 
 - **左侧可折叠任务树**：对话、群聊与本地项目统一收口在左侧导航栏，支持按群组/项目折叠展开多会话，消息、草稿与上下文完全隔离。
 - **定向 `@` 与并行执行**：群内无 `@` 广播协商分工；`@` 多位成员并行启动、互不阻塞；同一本地工作区内的并发写任务自动串行保护，避免 Git 锁竞争。
@@ -50,7 +61,7 @@ https://github.com/user-attachments/assets/08a53d6e-db63-4e72-96a3-0ce67c249fa0
   <img alt="多 Agent 并行执行与实时工作日志" src="docs/assets/worklog-live-light.png" width="100%" />
 </picture>
 
-### 2. 内置 Git Diff 审阅与跨厂商复核闭环
+### 3. 内置 Git Diff 审阅与跨厂商复核闭环
 
 - **单轮代码变更与一键回退**：每轮修改自动生成变更卡片，点击「查看变更」即可在侧边抽屉审阅单栏/双栏 Diff，支持单轮变更回退、Stage / Unstage / Discard。
 - **完整 Git 工作流**：内置 AI 生成提交信息、一键 Commit / Push / 切换分支 / 创建 Pull Request，以及按会话隔离的 **Git Worktree**。
@@ -62,7 +73,7 @@ https://github.com/user-attachments/assets/08a53d6e-db63-4e72-96a3-0ce67c249fa0
   <img alt="内置 Git Diff 审阅抽屉" src="docs/assets/git-diff-light.png" width="100%" />
 </picture>
 
-### 3. 配额与用量看板（Usage Dashboard）
+### 4. 配额与用量看板（Usage Dashboard）
 
 - **实时配额窗口**：直观展示 Codex 5 小时滚动限额、7 天配额进度与重置倒计时，避免关键时刻撞上限流。
 - **多厂商成本与缓存统计**：按 Agent、模型和私聊/群聊维度汇总 Token 消耗、Prompt 缓存命中率、缓存节省费用与折算成本。
@@ -74,7 +85,7 @@ https://github.com/user-attachments/assets/08a53d6e-db63-4e72-96a3-0ce67c249fa0
   <img alt="配额与用量看板" src="docs/assets/usage-dashboard-light.png" width="100%" />
 </picture>
 
-### 4. 更多工作台能力
+### 5. 更多工作台能力
 
 | 模块 | 说明 |
 | --- | --- |
@@ -95,6 +106,7 @@ AgentCrew 采用开放的 `ProviderAdapter` 适配器架构，不绑定单一厂
 | **Claude Code** | 本机 `claude` CLI（`stream-json` 协议） | 本机完成 Claude Code 登录配置 | 流式回复、工具调用、会话恢复、进程取消 |
 | **Gemini** | `Gemini CLI` 或 `Antigravity (agy)` 的 **ACP v1** 协议 | 本机完成 Gemini CLI / `agy` 登录配置 | 流式回复、工具事件、模型目录、会话恢复、交互审批 |
 | **DeepSeek** | `DeepSeek Harness SDK` | 在 DeepSeek Harness 中配置 API 凭证或环境变量 | 流式回复、默认工具集、私聊/群聊会话恢复、进程组取消 |
+| **自定义 API 成员** | OpenAI 兼容 Chat Completions API（任意中转或自建端点） | 在「接入」填写 Base URL 与 API Key，测试连通性后拉取并选择模型 | 流式回复、独立私聊/群聊协作、停用或移除后保留历史只读记录 |
 
 如需接入其他兼容 CLI / SDK / ACP 协议的本地编程 Agent，只需在 [`src-tauri/src/providers.rs`](src-tauri/src/providers.rs) 中实现 `ProviderAdapter` trait 并注册到 `BUILT_IN_DRIVERS`，即可复用全部工作台能力。
 
@@ -234,7 +246,7 @@ AgentCrew/
 ## 数据与安全说明
 
 - **数据归属本地**：数据库、附件缓存与任务证据全部保存在本机 Tauri 应用数据目录中，项目源码始终留在原始目录。
-- **凭证隔离**：AgentCrew 不读取、存储或转发任何厂商的 API Key 或登录凭据，认证完全交由对应 Agent 原生运行组件处理。
+- **凭证隔离**：对于本机 CLI / SDK Agent，AgentCrew 不读取、复制或转发其原生登录凭据；对于用户主动添加的自定义 API 成员，配置仅保存在本机应用数据目录，不会上传至第三方服务。
 - **权限边界**：工作目录约束不等同于操作系统级沙箱；Agent 的命令执行与文件写入受对应运行时策略控制，执行高风险操作前请做好 Git 版本管理。
 
 ---
