@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 
 export interface SidebarLayoutState {
   workspaceCollapsed: boolean;
@@ -18,7 +18,7 @@ interface UseSidebarLayoutOptions {
 export function useSidebarLayout({ disabled, hasSessions }: UseSidebarLayoutOptions) {
   const [sidebarLayout, setSidebarLayout] = useState<SidebarLayoutState>(() => {
     try {
-      const raw = localStorage.getItem("ai-gent.sidebar-layout.v1");
+      const raw = localStorage.getItem("ai-gent.sidebar-layout.v3");
       if (raw) {
         const saved = JSON.parse(raw);
         return {
@@ -27,13 +27,12 @@ export function useSidebarLayout({ disabled, hasSessions }: UseSidebarLayoutOpti
         };
       }
     } catch {}
+    const narrow = typeof window !== "undefined" && window.innerWidth < 720;
     return {
-      workspaceCollapsed: typeof window !== "undefined" && window.innerWidth < 980,
-      sessionsCollapsed: typeof window !== "undefined" && window.innerWidth < 720,
+      workspaceCollapsed: narrow,
+      sessionsCollapsed: narrow,
     };
   });
-
-  const savedBeforeCollapseRef = useRef<SidebarLayoutState | null>(null);
 
   const updateSidebarLayout = useCallback(
     (updater: (prev: SidebarLayoutState) => SidebarLayoutState, persist = true) => {
@@ -41,7 +40,7 @@ export function useSidebarLayout({ disabled, hasSessions }: UseSidebarLayoutOpti
         const next = updater(prev);
         if (persist) {
           try {
-            localStorage.setItem("ai-gent.sidebar-layout.v1", JSON.stringify(next));
+            localStorage.setItem("ai-gent.sidebar-layout.v3", JSON.stringify(next));
           } catch {}
         }
         return next;
@@ -147,19 +146,11 @@ export function useSidebarLayout({ disabled, hasSessions }: UseSidebarLayoutOpti
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
         if (disabled) return;
         e.preventDefault();
-        updateSidebarLayout(prev => {
-          const allCollapsed = prev.workspaceCollapsed && (!hasSessions || prev.sessionsCollapsed);
-          if (allCollapsed) {
-            const restored = savedBeforeCollapseRef.current;
-            savedBeforeCollapseRef.current = null;
-            if (restored && (!restored.workspaceCollapsed || (hasSessions && !restored.sessionsCollapsed))) {
-              return restored;
-            }
-            return { workspaceCollapsed: false, sessionsCollapsed: false };
-          }
-          savedBeforeCollapseRef.current = prev;
-          return { workspaceCollapsed: true, sessionsCollapsed: hasSessions ? true : prev.sessionsCollapsed };
-        });
+        updateSidebarLayout(prev =>
+          hasSessions
+            ? { ...prev, sessionsCollapsed: !prev.sessionsCollapsed }
+            : { ...prev, workspaceCollapsed: !prev.workspaceCollapsed },
+        );
       }
     };
     window.addEventListener("keydown", onKey);

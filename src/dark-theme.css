@@ -390,11 +390,46 @@
   color: #cbd5e1;
 }
 
+:root[data-theme="dark"] .session-new-compact {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(129, 140, 248, 0.3);
+  color: #a5b4fc;
+}
+
+:root[data-theme="dark"] .session-new-compact:hover {
+  background: #4f46e5;
+  border-color: #4f46e5;
+  color: #ffffff;
+}
+
+:root[data-theme="dark"] .session-filters {
+  background: #1e293b;
+}
+
+:root[data-theme="dark"] .session-filters button {
+  color: #94a3b8;
+}
+
+:root[data-theme="dark"] .session-filters button:hover {
+  color: #f1f5f9;
+}
+
+:root[data-theme="dark"] .session-filters button.active {
+  background: #0f172a;
+  color: #f8fafc;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
 :root[data-theme="dark"] .session-search,
 :root[data-theme="dark"] .hub-search {
   background: #1e293b;
   border-color: #334155;
   color: #94a3b8;
+}
+
+:root[data-theme="dark"] .session-search:focus-within {
+  background: #111827;
+  border-color: #6366f1;
 }
 
 :root[data-theme="dark"] .session-search input,
@@ -412,7 +447,24 @@
 :root[data-theme="dark"] .group-sidebar-row.active {
   background: #1e1b4b;
   border-color: #3730a3;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 }
+
+:root[data-theme="dark"] .session-row.active .session-copy strong {
+  color: #c7d2fe;
+}
+
+:root[data-theme="dark"] .session-row-menu {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}
+
+:root[data-theme="dark"] .avatar-group-indigo { background: rgba(79, 70, 229, 0.22); color: #a5b4fc; }
+:root[data-theme="dark"] .avatar-group-teal { background: rgba(20, 184, 166, 0.2); color: #5eead4; }
+:root[data-theme="dark"] .avatar-group-amber { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+:root[data-theme="dark"] .avatar-group-rose { background: rgba(244, 63, 94, 0.2); color: #fda4af; }
+:root[data-theme="dark"] .avatar-group-violet { background: rgba(139, 92, 246, 0.22); color: #c4b5fd; }
+:root[data-theme="dark"] .avatar-group-sky { background: rgba(14, 165, 233, 0.2); color: #7dd3fc; }
 
 :root[data-theme="dark"] .session-row.is-draft {
   background: rgba(30, 27, 75, 0.72);
