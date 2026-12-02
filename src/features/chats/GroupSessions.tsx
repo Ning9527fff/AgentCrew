@@ -612,7 +612,7 @@ export function GroupHub({ groups, projects, onSelect, onCreate }: { groups: Gro
   </div></section>;
 }
 
-export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDraft = false, loading, saving, unreadByConversation, searchPlaceholder = "搜索本群会话", bottomNote = "会话独立 · 项目共享", onSelect, onCreate, onRename, onArchive, onDelete, onCollapse, resizing, onResizeStart, onResizeReset }: { sessions: T[]; selected?: T; isDraft?: boolean; loading: boolean; saving: boolean; unreadByConversation?: Record<string, "completed" | "failed" | "attention">; searchPlaceholder?: string; bottomNote?: string; onSelect: (session: T) => void; onCreate: () => void; onRename: (session: T, nextName: string) => Promise<void>; onArchive: (session: T) => void; onDelete: (session: T) => void; onCollapse?: () => void; resizing?: boolean; onResizeStart?: (event: ReactMouseEvent<HTMLDivElement>) => void; onResizeReset?: () => void }) {
+export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDraft = false, canCreate = true, loading, saving, unreadByConversation, searchPlaceholder = "搜索本群会话", bottomNote = "会话独立 · 项目共享", onSelect, onCreate, onRename, onArchive, onDelete, onCollapse, resizing, onResizeStart, onResizeReset }: { sessions: T[]; selected?: T; isDraft?: boolean; canCreate?: boolean; loading: boolean; saving: boolean; unreadByConversation?: Record<string, "completed" | "failed" | "attention">; searchPlaceholder?: string; bottomNote?: string; onSelect: (session: T) => void; onCreate: () => void; onRename: (session: T, nextName: string) => Promise<void>; onArchive: (session: T) => void; onDelete: (session: T) => void; onCollapse?: () => void; resizing?: boolean; onResizeStart?: (event: ReactMouseEvent<HTMLDivElement>) => void; onResizeReset?: () => void }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"active" | "scheduled" | "archived">(
     selected?.archived ? "archived" : selected?.is_scheduled ? "scheduled" : "active",
@@ -694,7 +694,7 @@ export function SessionSidebar<T extends ChatSession>({ sessions, selected, isDr
   const menuBusy = !!menuSession?.status && ["running", "paused", "cancelling"].includes(menuSession.status);
   return <aside className="group-session-sidebar" aria-label="会话列表">
     <div className="session-heading"><h2>会话 <span className="session-count">{activeCount}</span></h2>{onCollapse ? <button type="button" className="sidebar-collapse-btn" title="收起会话列表" aria-label="收起会话列表" onClick={onCollapse}><Icon name="chevronsLeft" size={15} /></button> : <Icon name="chat" size={18} />}</div>
-    <button className="session-new" onClick={onCreate}><Icon name="plus" size={18} />新建会话</button>
+    {canCreate && <button className="session-new" onClick={onCreate}><Icon name="plus" size={18} />新建会话</button>}
     <label className="session-search"><Icon name="search" size={15} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder={searchPlaceholder} aria-label={searchPlaceholder} /></label>
     <div className="session-filters">
       <button className={filter === "active" ? "active" : ""} aria-pressed={filter === "active"} onClick={() => setFilter("active")}>进行中</button>

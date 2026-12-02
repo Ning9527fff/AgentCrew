@@ -569,6 +569,7 @@ pub async fn private_session_create(app: tauri::AppHandle, agent_id: String, nam
     codex_call(app, move |_, store| {
         let gate = handle.state::<crate::deepseek::ExecutionGate>();
         let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+        crate::agents::ensure_enabled(&store, &agent_id)?;
         let value = serde_json::to_value(store.create_private_session(&agent_id, &name)?).map_err(|e| e.to_string())?;
         crate::events::emit_private_sessions_sync(Some(&agent_id));
         Ok(value)
