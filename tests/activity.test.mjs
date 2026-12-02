@@ -33,7 +33,7 @@ test("shows live progress header before the first output and does not reuse a pr
   const html = renderToStaticMarkup(createElement(TaskActivity, { block }));
   assert.match(html, /is-active/);
   assert.match(html, /正在思考/);
-  assert.match(html, /aria-expanded="false"/);
+  assert.match(html, /aria-expanded="true"/);
 });
 
 test("keeps interleaved group members in their own task records", () => {

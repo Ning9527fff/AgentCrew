@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Icon, { type IconName } from "../../components/Icon";
 import MessageBody from "./MessageBody";
 import { elapsed, type ReplyBlock } from "./activity";
@@ -217,13 +217,18 @@ function WorkLogRow({ item, defaultOpen, turnActive }: { item: WorkLogItem; defa
 }
 
 export default function TaskActivity({ block }: { block: ReplyBlock }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(block.active);
   const [showAll, setShowAll] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const [scrollFade, setScrollFade] = useState({ top: false, bottom: false });
+  const timelineRef = useRef<HTMLDivElement>(null);
+  const autoFollowRef = useRef(true);
 
   useEffect(() => {
-    setOpen(false);
+    setOpen(block.active);
     setShowAll(false);
+    autoFollowRef.current = true;
+    setScrollFade({ top: false, bottom: false });
   }, [block.id, block.active]);
 
   useEffect(() => {
@@ -236,7 +241,6 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
   const rawItems = block.activity.filter(
     message => message.role !== "assignment" && message.text.trim(),
   );
-  if (!block.active && rawItems.length === 0) return null;
 
   const turnTerminated =
     !block.active && Boolean(block.outcome && ["cancelled", "failed", "interrupted"].includes(block.outcome));
@@ -314,6 +318,42 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
     ? timelineItems.slice(0, MAX_COMPACT_ITEMS)
     : timelineItems;
   const hiddenCount = timelineItems.length - visibleItems.length;
+  const lastTimelineKey = activeStep
+    ? `${activeStep.id}:${activeStep.status}:${activeStep.body?.length ?? 0}`
+    : "";
+
+  const updateScrollState = (el: HTMLDivElement) => {
+    const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const top = el.scrollTop > 4;
+    const bottom = distanceFromBottom > 4;
+    setScrollFade(prev => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+  };
+
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!block.active || !open || !el) {
+      setScrollFade(prev => (prev.top || prev.bottom ? { top: false, bottom: false } : prev));
+      return;
+    }
+    if (autoFollowRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    updateScrollState(el);
+  }, [block.active, open, timelineItems.length, lastTimelineKey]);
+
+  const handleTimelineScroll = () => {
+    const el = timelineRef.current;
+    if (!block.active || !el) return;
+    const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    autoFollowRef.current = distanceFromBottom <= 24;
+    updateScrollState(el);
+  };
+
+  if (!block.active && rawItems.length === 0) return null;
+
+  const liveScrollClasses = block.active
+    ? `is-live-scroll${scrollFade.top ? " has-top-fade" : ""}${scrollFade.bottom ? " has-bottom-fade" : ""}`
+    : "";
 
   return (
     <div className={`task-activity worklog ${block.active ? "is-active" : ""} ${failed ? "has-failure" : ""}`}>
@@ -346,7 +386,12 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
       )}
 
       {open && (
-        <div className="task-activity-items worklog-timeline" id={`activity-${block.id}`}>
+        <div
+          ref={timelineRef}
+          onScroll={handleTimelineScroll}
+          className={`task-activity-items worklog-timeline ${liveScrollClasses}`.trim()}
+          id={`activity-${block.id}`}
+        >
           {visibleItems.length > 0 ? (
             <div className="worklog-list">
               {visibleItems.map(item => (

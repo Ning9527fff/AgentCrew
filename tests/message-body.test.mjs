@@ -8,6 +8,7 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false }
 after(() => server.close());
 const { default: MessageBody, primeAttachmentPreview } = await server.ssrLoadModule("/src/features/chats/MessageBody.tsx");
 const { default: ChatStage } = await server.ssrLoadModule("/src/features/chats/ChatStage.tsx");
+const { default: TaskActivity } = await server.ssrLoadModule("/src/features/chats/TaskActivity.tsx");
 const { formatReplyPreview } = await server.ssrLoadModule("/src/features/chats/replyPreview.ts");
 const render = text => renderToStaticMarkup(createElement(MessageBody, { text }));
 
@@ -266,4 +267,35 @@ test("groups consecutive standalone user message images into a single horizontal
   assert.match(html, /<p>你看这两张表：<\/p><div class="message-image-grid">/);
   assert.equal((html.match(/class="message-image-grid"/g) ?? []).length, 1);
   assert.equal((html.match(/class="message-image-thumbnail"/g) ?? []).length, 2);
+});
+
+test("TaskActivity expands live worklog during active turns and collapses when completed", () => {
+  const activity = [
+    { id: "m1", role: "tool", text: "命令：ls -la\n状态：completed\n退出码：0\n耗时：12ms\nREADME.md", createdAt: "2026-12-02T00:00:00Z" },
+  ];
+  const activeHtml = renderToStaticMarkup(createElement(TaskActivity, {
+    block: {
+      id: "turn-live",
+      active: true,
+      activity,
+      startedAt: "2026-12-02T00:00:00Z",
+      endedAt: null,
+    },
+  }));
+  assert.match(activeHtml, /aria-expanded="true"/);
+  assert.match(activeHtml, /class="task-activity-items worklog-timeline is-live-scroll"/);
+  assert.match(activeHtml, /ls -la/);
+
+  const settledHtml = renderToStaticMarkup(createElement(TaskActivity, {
+    block: {
+      id: "turn-done",
+      active: false,
+      activity,
+      startedAt: "2026-12-02T00:00:00Z",
+      endedAt: "2026-12-02T00:00:10Z",
+    },
+  }));
+  assert.match(settledHtml, /aria-expanded="false"/);
+  assert.doesNotMatch(settledHtml, /worklog-timeline/);
+  assert.match(settledHtml, /1 次命令/);
 });

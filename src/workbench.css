@@ -229,6 +229,10 @@ button { -webkit-tap-highlight-color: transparent; }
 @keyframes worklog-pulse { 0% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0.45); } 70% { box-shadow: 0 0 0 6px rgba(79, 70, 229, 0); } 100% { box-shadow: 0 0 0 0 rgba(79, 70, 229, 0); } }
 @keyframes worklog-spin { to { transform: rotate(360deg); } }
 .task-activity-items.worklog-timeline { padding: 8px 0 4px; display: flex; flex-direction: column; gap: 6px; background: transparent; border: 0; }
+.task-activity-items.worklog-timeline.is-live-scroll { max-height: 240px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+.task-activity-items.worklog-timeline.is-live-scroll.has-top-fade { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%); }
+.task-activity-items.worklog-timeline.is-live-scroll.has-bottom-fade { -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%); }
+.task-activity-items.worklog-timeline.is-live-scroll.has-top-fade.has-bottom-fade { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%); }
 .worklog-context { border-radius: 0; background: transparent; border: 0; }
 .worklog-context.is-open { border-color: transparent; }
 .worklog-context-trigger { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 0; border: 0; background: transparent; color: #94a3b8; cursor: pointer; text-align: left; font-size: 12px; line-height: 1.4; }
