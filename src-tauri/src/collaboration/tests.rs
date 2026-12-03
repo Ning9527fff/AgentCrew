@@ -2050,3 +2050,62 @@ fn interjection_preserves_selected_delivered_and_queued_receipts_and_annotates_s
         .pending_prompt
         .contains("【执行/讨论回执】gemini 已完成任务"));
 }
+
+#[test]
+fn readonly_turn_uses_light_snapshot_and_write_turn_uses_full_snapshot() {
+    let (_dir, store, group) = fixture();
+    {
+        let conn = store.connect().unwrap();
+        conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text) VALUES('task','m-ro','codex','model','请只读复核方案')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text) VALUES('task','m-rw','deepseek','model','请修改 src/App.tsx')",
+            [],
+        )
+        .unwrap();
+    }
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+
+    let data = task_results::result(&store, &group, "task").unwrap();
+    let steps = data["steps"].as_array().unwrap();
+    let ro_step = steps.iter().find(|s| s["agent"] == "codex").unwrap();
+    let rw_step = steps.iter().find(|s| s["agent"] == "deepseek").unwrap();
+
+    assert_eq!(ro_step["before"]["light"], json!(true));
+    assert_eq!(ro_step["before"]["diff"], json!(""));
+    assert_eq!(rw_step["before"]["light"], json!(false));
+
+    // When readonly step finishes, after snapshot should also remain light.
+    providers.finish(&store, &group, "codex", "复核完成");
+    assert!(providers.tick(&store));
+    let after_data = task_results::result(&store, &group, "task").unwrap();
+    let ro_done = after_data["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["agent"] == "codex")
+        .unwrap();
+    assert_eq!(ro_done["after"]["light"], json!(true));
+    assert_eq!(ro_done["after"]["diff"], json!(""));
+}
+
+#[test]
+fn legacy_workspace_evidence_json_without_light_field_deserializes() {
+    let legacy_json = json!({
+        "root": "/tmp/demo",
+        "captured_at_ms": 1700000000000u64,
+        "head": "abc123",
+        "git_status": "",
+        "diff": "",
+        "files": [],
+        "limitations": []
+    })
+    .to_string();
+    let parsed: task_results::WorkspaceEvidence = serde_json::from_str(&legacy_json).unwrap();
+    assert!(!parsed.light);
+}

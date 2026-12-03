@@ -33,6 +33,88 @@ static MEMBER_RUN_WATCH: OnceLock<Mutex<HashMap<(String, String), MemberRunWatch
     OnceLock::new();
 static WRITE_WAIT_NOTIFIED: OnceLock<Mutex<HashSet<(String, String, String)>>> = OnceLock::new();
 
+type PrefetchKey = (String, String, String, i64);
+
+enum Prefetch {
+    Pending(Instant),
+    Ready(Instant, task_results::WorkspaceEvidence),
+}
+
+static PREFETCH: OnceLock<Mutex<HashMap<PrefetchKey, Prefetch>>> = OnceLock::new();
+
+const PREFETCH_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
+const PREFETCH_READY_TTL: Duration = Duration::from_secs(60);
+const PREFETCH_PRUNE_AGE: Duration = Duration::from_secs(300);
+
+fn prefetch_cache() -> &'static Mutex<HashMap<PrefetchKey, Prefetch>> {
+    PREFETCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prefetch_timestamp(entry: &Prefetch) -> Instant {
+    match entry {
+        Prefetch::Pending(ts) | Prefetch::Ready(ts, _) => *ts,
+    }
+}
+
+fn acquire_workspace_evidence(
+    app: Option<&tauri::AppHandle>,
+    root: &str,
+    current: &Task,
+    is_write_task: bool,
+) -> Option<task_results::WorkspaceEvidence> {
+    if app.is_none() {
+        return Some(if is_write_task {
+            task_results::capture(root)
+        } else {
+            task_results::capture_light(root)
+        });
+    }
+    let key: PrefetchKey = (
+        current.id.clone(),
+        current.current_agent.clone(),
+        current.pending_source_message.clone().unwrap_or_default(),
+        current.generation,
+    );
+    let now = Instant::now();
+    let mut guard = prefetch_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, v| now.saturating_duration_since(prefetch_timestamp(v)) <= PREFETCH_PRUNE_AGE);
+    match guard.remove(&key) {
+        Some(Prefetch::Ready(ts, evidence))
+            if now.saturating_duration_since(ts) <= PREFETCH_READY_TTL =>
+        {
+            return Some(evidence);
+        }
+        Some(Prefetch::Ready(_, _)) => {
+            // Stale ready snapshot; fall through to re-capture.
+        }
+        Some(Prefetch::Pending(ts))
+            if now.saturating_duration_since(ts) > PREFETCH_PENDING_TIMEOUT =>
+        {
+            return Some(task_results::capture_timeout_fallback(root));
+        }
+        Some(pending @ Prefetch::Pending(_)) => {
+            guard.insert(key, pending);
+            return None;
+        }
+        None => {}
+    }
+    guard.insert(key.clone(), Prefetch::Pending(now));
+    drop(guard);
+    let root_owned = root.to_owned();
+    std::thread::spawn(move || {
+        let evidence = if is_write_task {
+            task_results::capture(&root_owned)
+        } else {
+            task_results::capture_light(&root_owned)
+        };
+        let mut guard = prefetch_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(guard.get(&key), Some(Prefetch::Pending(_))) {
+            guard.insert(key, Prefetch::Ready(Instant::now(), evidence));
+        }
+    });
+    None
+}
+
 fn write_wait_notified() -> &'static Mutex<HashSet<(String, String, String)>> {
     WRITE_WAIT_NOTIFIED.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -120,6 +202,22 @@ fn agent_has_file_tools(
     Ok(caps.get("tools").and_then(Value::as_bool) != Some(false))
 }
 
+fn current_is_write_task(store: &Store, current: &Task) -> Result<bool, String> {
+    let connection = store.connect()?;
+    if !agent_has_file_tools(&connection, &current.current_agent)? {
+        return Ok(false);
+    }
+    let Some(own_text) = member_input_text(
+        &connection,
+        &current.id,
+        &current.current_agent,
+        current.pending_source_message.as_deref(),
+    )? else {
+        return Ok(false);
+    };
+    Ok(is_write_intent_text(&own_text))
+}
+
 fn workspace_write_conflict_holder(
     store: &Store,
     current: &Task,
@@ -128,21 +226,10 @@ fn workspace_write_conflict_holder(
     if root.trim().is_empty() {
         return Ok(None);
     }
+    if !current_is_write_task(store, current)? {
+        return Ok(None);
+    }
     let connection = store.connect()?;
-    if !agent_has_file_tools(&connection, &current.current_agent)? {
-        return Ok(None);
-    }
-    let Some(own_text) = member_input_text(
-        &connection,
-        &current.id,
-        &current.current_agent,
-        current.pending_source_message.as_deref(),
-    )? else {
-        return Ok(None);
-    };
-    if !is_write_intent_text(&own_text) {
-        return Ok(None);
-    }
     let mut statement = connection
         .prepare(
             "SELECT m.task_id, m.agent, m.source_message
@@ -1226,11 +1313,12 @@ fn tick_member(
             return Ok(());
         }
         clear_member_watch(&current.id, &current.current_agent);
-        task_results::finish(
-            store,
-            current,
-            session["status"].as_str().unwrap_or("interrupted"),
-        )?;
+        let final_status = session["status"].as_str().unwrap_or("interrupted");
+        if app.is_some() {
+            task_results::finish_async(store, current, final_status)?;
+        } else {
+            task_results::finish(store, current, final_status)?;
+        }
         if session["status"] != "completed" {
             return Err(format!(
                 "本轮未正常完成（{}）。",
@@ -1321,7 +1409,10 @@ fn tick_member(
     if let Ok(mut guard) = write_wait_notified().lock() {
         guard.remove(&wait_key);
     }
-    let evidence = task_results::capture(&root);
+    let is_write_task = current_is_write_task(store, &current)?;
+    let Some(evidence) = acquire_workspace_evidence(app, &root, &current, is_write_task) else {
+        return Ok(());
+    };
     if let Err(err) = crate::context_governance::check_auto_compact_before_send(
         app,
         store,

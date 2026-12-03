@@ -31,6 +31,8 @@ pub struct WorkspaceEvidence {
     diff: String,
     files: Vec<FileEvidence>,
     limitations: Vec<String>,
+    #[serde(default)]
+    pub light: bool,
 }
 
 fn sensitive(path: &Path) -> bool {
@@ -140,12 +142,62 @@ fn file_evidence(root: &Path, relative: &str, budget: &mut usize) -> FileEvidenc
     entry
 }
 
-pub fn capture(root: &str) -> WorkspaceEvidence {
-    let normalized = if let Some(unc) = root.strip_prefix(r"\\?\UNC\") {
+fn normalize_root(root: &str) -> String {
+    if let Some(unc) = root.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else {
         root.strip_prefix(r"\\?\").unwrap_or(root).to_owned()
-    };
+    }
+}
+
+pub fn capture_light(root: &str) -> WorkspaceEvidence {
+    let normalized = normalize_root(root);
+    let root = normalized.as_str();
+    let git = |args: &[&str]| collaboration::git_output(root, args);
+    WorkspaceEvidence {
+        root: root.to_owned(),
+        captured_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        head: git(&["rev-parse", "HEAD"]).unwrap_or_else(|e| format!("无可用 HEAD：{e}")),
+        git_status: git(&[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ])
+        .unwrap_or_else(|e| format!("无可用 Git 状态：{e}")),
+        diff: String::new(),
+        files: Vec::new(),
+        limitations: vec![
+            "只读任务：未采集 diff 与文件内容，请按需自行读取实际文件。".into(),
+            "Agent 回复是其陈述；有工具记录也不等于测试通过。复核要求读取实际文件，应用不自动认定复核或修正已通过。".into(),
+        ],
+        light: true,
+    }
+}
+
+pub fn capture_timeout_fallback(root: &str) -> WorkspaceEvidence {
+    let normalized = normalize_root(root);
+    WorkspaceEvidence {
+        root: normalized,
+        captured_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        head: String::new(),
+        git_status: String::new(),
+        diff: String::new(),
+        files: Vec::new(),
+        limitations: vec!["工作区快照采集超时，已跳过；请自行读取实际文件。".into()],
+        light: true,
+    }
+}
+
+pub fn capture(root: &str) -> WorkspaceEvidence {
+    let normalized = normalize_root(root);
     let root = normalized.as_str();
     let git = |args: &[&str]| collaboration::git_output(root, args);
     let mut evidence = WorkspaceEvidence {
@@ -161,6 +213,7 @@ pub fn capture(root: &str) -> WorkspaceEvidence {
             "仅采集 Git 变更候选：最多 40 个文件，每文件 8000 字节，总文本 64000 字节；不包含完整项目或完整原始协议。".into(),
             "Agent 回复是其陈述；有工具记录也不等于测试通过。复核要求读取实际文件，应用不自动认定复核或修正已通过。".into(),
         ],
+        light: false,
     };
     let tracked = git(&["diff", "--relative", "--name-only", "-z", "HEAD", "--", "."])
         .or_else(|_| git(&["ls-files", "--cached", "-z", "--", "."]));
@@ -268,6 +321,19 @@ pub fn begin(
 }
 
 pub fn finish(store: &Store, task: &Task, status: &str) -> Result<(), String> {
+    finish_with_mode(store, task, status, false)
+}
+
+pub fn finish_async(store: &Store, task: &Task, status: &str) -> Result<(), String> {
+    finish_with_mode(store, task, status, true)
+}
+
+fn finish_with_mode(
+    store: &Store,
+    task: &Task,
+    status: &str,
+    async_snapshot: bool,
+) -> Result<(), String> {
     let mut connection = store.connect()?;
     let open: Option<(i64,i64,String,String)> = connection.query_row(
         "SELECT id,sequence_start,agent,before_snapshot FROM group_task_steps WHERE task_id=?1 AND agent=?2 AND status='running' ORDER BY ordinal DESC LIMIT 1", params![task.id,task.current_agent],
@@ -277,7 +343,16 @@ pub fn finish(store: &Store, task: &Task, status: &str) -> Result<(), String> {
         return Ok(());
     };
     let before: WorkspaceEvidence = serde_json::from_str(&before).map_err(|e| e.to_string())?;
-    let after = serde_json::to_string(&capture(&before.root)).map_err(|e| e.to_string())?;
+    let after: Option<String> = if async_snapshot {
+        None
+    } else {
+        let evidence = if before.light {
+            capture_light(&before.root)
+        } else {
+            capture(&before.root)
+        };
+        Some(serde_json::to_string(&evidence).map_err(|e| e.to_string())?)
+    };
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     let end: i64 = tx
         .query_row(
@@ -293,7 +368,30 @@ pub fn finish(store: &Store, task: &Task, status: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?
     };
     tx.execute("UPDATE group_task_steps SET status=?2,sequence_end=?3,after_snapshot=?4,messages=?5,finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND status='running'", params![step,status,end,after,serde_json::to_string(&messages).map_err(|e|e.to_string())?]).map_err(|e|e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    if async_snapshot {
+        let path = store.path.clone();
+        let root = before.root;
+        let light = before.light;
+        std::thread::spawn(move || {
+            let evidence = if light {
+                capture_light(&root)
+            } else {
+                capture(&root)
+            };
+            let Ok(serialized) = serde_json::to_string(&evidence) else {
+                return;
+            };
+            let bg_store = Store { path };
+            if let Ok(conn) = bg_store.connect() {
+                let _ = conn.execute(
+                    "UPDATE group_task_steps SET after_snapshot=?2 WHERE id=?1 AND after_snapshot IS NULL",
+                    params![step, serialized],
+                );
+            }
+        });
+    }
+    Ok(())
 }
 
 pub fn list(store: &Store, group: &str) -> Result<Value, String> {
