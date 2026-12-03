@@ -653,16 +653,29 @@ pub fn conversation_context(
             .ok();
         let alt_conv_id = runtime_conv_id.as_deref().unwrap_or(conversation_id);
 
+        let last_compacted_at: Option<i64> = conn
+            .query_row(
+                "SELECT CAST(strftime('%s', last_compacted_at) AS INTEGER)
+                 FROM context_governance_state
+                 WHERE conversation_id=?1 AND agent_id=?2 AND last_compacted_at IS NOT NULL",
+                params![conversation_id, member],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+
         // Query latest non-zero usage record for this conversation (logical or runtime id) and agent.
+        // Ignore stale usage rows recorded before the most recent context compaction/rollover.
         let latest_recorded: Option<(String, i64, i64, i64)> = conn
             .query_row(
                 "SELECT model, input_tokens, output_tokens, cached_tokens
                  FROM usage_records
                  WHERE (conversation_id=?1 OR conversation_id=?2) AND (agent_id=?3 OR provider_kind=?4)
                    AND (input_tokens > 0 OR output_tokens > 0 OR cached_tokens > 0)
+                   AND (?5 IS NULL OR created_at > ?5)
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT 1",
-                params![conversation_id, alt_conv_id, member, provider_kind],
+                params![conversation_id, alt_conv_id, member, provider_kind, last_compacted_at],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
@@ -707,6 +720,12 @@ pub fn conversation_context(
                 // separately from non-cached inputTokens.
                 let used = (effective_input_tokens(&provider_kind, inp, cached) + out).max(0);
                 (model, inp, out, cached, used, window, "recorded")
+            } else if let Some(rollover_tokens) =
+                crate::context_governance::pending_rollover_tokens(conversation_id, member)
+            {
+                let window = estimate_context_window(&provider_kind, &session_model);
+                let used = rollover_tokens.max(0);
+                (session_model, used, 0, 0, used, window, "recorded")
             } else {
                 let window = estimate_context_window(&provider_kind, &session_model);
                 (session_model, 0, 0, 0, 0, window, "none")

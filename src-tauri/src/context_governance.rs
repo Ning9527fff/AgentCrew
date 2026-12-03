@@ -48,6 +48,40 @@ pub fn take_pending_rollover_context(conversation_id: &str, agent_id: &str) -> O
         .and_then(|mut g| g.remove(&(conversation_id.to_owned(), agent_id.to_owned())))
 }
 
+pub fn pending_rollover_tokens(conversation_id: &str, agent_id: &str) -> Option<i64> {
+    rollover_map().lock().ok().and_then(|g| {
+        g.get(&(conversation_id.to_owned(), agent_id.to_owned()))
+            .map(|ctx| ((ctx.len() as f64) / 3.2).round() as i64)
+    })
+}
+
+fn is_in_cooldown(
+    connection: &rusqlite::Connection,
+    conversation_id: &str,
+    agent_id: &str,
+) -> Result<bool, String> {
+    let last_seq: i64 = connection
+        .query_row(
+            "SELECT last_compacted_sequence FROM context_governance_state WHERE conversation_id=?1 AND agent_id=?2",
+            params![conversation_id, agent_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0);
+    if last_seq <= 0 {
+        return Ok(false);
+    }
+    let assistant_turns_since: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM codex_messages WHERE conversation_id=?1 AND role='assistant' AND sequence>?2",
+            params![conversation_id, last_seq],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(assistant_turns_since < COOLDOWN_MIN_TURNS)
+}
+
 pub fn get_auto_compact(store: &Store) -> Result<bool, String> {
     let val: Option<i64> = store
         .connect()?
@@ -273,28 +307,8 @@ pub fn compact_or_rollover(
         )
         .unwrap_or(0);
 
-    if !force_manual {
-        let last_seq: i64 = connection
-            .query_row(
-                "SELECT last_compacted_sequence FROM context_governance_state WHERE conversation_id=?1 AND agent_id=?2",
-                params![conversation_id, agent_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .unwrap_or(0);
-        if last_seq > 0 {
-            let assistant_turns_since: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM codex_messages WHERE conversation_id=?1 AND role='assistant' AND sequence>?2",
-                    params![conversation_id, last_seq],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if assistant_turns_since < COOLDOWN_MIN_TURNS {
-                return Err("上下文刚整理过但占用仍超过 80%，触发冷却保护。请手动精简要求或点击「从这里分叉」开启新会话。".into());
-            }
-        }
+    if !force_manual && is_in_cooldown(&connection, conversation_id, agent_id)? {
+        return Err("上下文刚整理过但占用仍超过 80%，触发冷却保护。请手动精简要求或点击「从这里分叉」开启新会话。".into());
     }
 
     // Measure pre_tokens
@@ -503,6 +517,12 @@ pub fn check_auto_compact_before_send(
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     if percent >= AUTO_COMPACT_THRESHOLD_PERCENT {
+        // Cooldown prevents repeated auto-compact loops, but should never block
+        // the user from sending the next message.
+        let connection = store.connect()?;
+        if is_in_cooldown(&connection, conversation_id, agent_id)? {
+            return Ok(None);
+        }
         let res = compact_or_rollover(app, store, conversation_id, agent_id, false)?;
         return Ok(Some(res));
     }
@@ -644,5 +664,82 @@ mod tests {
         // Immediate auto compact without 3 new assistant turns hits cooldown
         let err = compact_or_rollover(None, &store, conv, "codex", false).unwrap_err();
         assert!(err.contains("冷却保护"));
+    }
+
+    #[test]
+    fn gemini_rollover_resets_stale_usage_and_cooldown_does_not_block_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        let conv = "conv-gemini-rollover";
+        conn.execute(
+            "INSERT OR IGNORE INTO agents(id, display_name, provider_kind, runtime_kind, registration_state, availability, enabled)
+             VALUES('gemini', 'Gemini', 'gemini', 'gemini-acp', 'active', 'ready', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations(id, workspace_path) VALUES(?1, ?2)",
+            params![conv, dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        for i in 1..=6 {
+            let role = if i % 2 == 1 { "user" } else { "assistant" };
+            conn.execute(
+                "INSERT INTO codex_messages(conversation_id, item_id, role, text, agent) VALUES(?1, ?2, ?3, ?4, 'gemini')",
+                params![conv, format!("gm-{i}"), role, format!("Gemini turn {i}")],
+            )
+            .unwrap();
+        }
+        // Record a pre-compaction usage row exceeding 80% of Gemini's 1M context window
+        conn.execute(
+            "INSERT INTO usage_records(id, agent_id, provider_kind, model, conversation_id, scope_kind, input_tokens, output_tokens, cached_tokens, cost_usd, status, created_at)
+             VALUES('u-pre', 'gemini', 'gemini', 'gemini-3-pro', ?1, 'private', 100000, 10000, 800000, 0.5, 'completed', unixepoch() - 60)",
+            params![conv],
+        )
+        .unwrap();
+
+        // First send triggers auto-compact rollover
+        let first = check_auto_compact_before_send(None, &store, conv, "gemini")
+            .unwrap()
+            .expect("should auto-compact when usage >= 80%");
+        assert!(first.compacted);
+        assert_eq!(first.mode, "rollover");
+
+        // After rollover, stale pre-compaction usage row is ignored (uses pending rollover estimate)
+        let sessions = serde_json::Map::new();
+        let ctx_after = crate::usage::conversation_context(
+            &store,
+            conv,
+            &["gemini".to_owned()],
+            &sessions,
+            None,
+        )
+        .unwrap();
+        let pct_after = ctx_after["gemini"]["percent"].as_f64().unwrap();
+        assert!(pct_after < 5.0, "expected low percent after rollover, got {pct_after}");
+
+        // Consume rollover context as if the turn started, then failed without new usage
+        let _ = take_pending_rollover_context(conv, "gemini");
+        let ctx_after_failed_turn = crate::usage::conversation_context(
+            &store,
+            conv,
+            &["gemini".to_owned()],
+            &sessions,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ctx_after_failed_turn["gemini"]["percent"].as_f64().unwrap(), 0.0);
+
+        // Even if a new post-compact usage record is still >= 80% during cooldown,
+        // check_auto_compact_before_send skips auto-compact instead of blocking send.
+        conn.execute(
+            "INSERT INTO usage_records(id, agent_id, provider_kind, model, conversation_id, scope_kind, input_tokens, output_tokens, cached_tokens, cost_usd, status, created_at)
+             VALUES('u-post', 'gemini', 'gemini', 'gemini-3-pro', ?1, 'private', 100000, 10000, 800000, 0.5, 'completed', unixepoch() + 60)",
+            params![conv],
+        )
+        .unwrap();
+        let second = check_auto_compact_before_send(None, &store, conv, "gemini").unwrap();
+        assert!(second.is_none(), "cooldown should skip auto-compact without error");
     }
 }
