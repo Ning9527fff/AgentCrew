@@ -3,6 +3,7 @@ use rusqlite::params;
 
 // UTF-8 bytes give a conservative token budget without a provider-specific tokenizer.
 const RECENT_BYTES: usize = 12_000;
+const INCREMENTAL_BYTES: usize = 10_000;
 const SUMMARY_BYTES: usize = 8_000;
 const RELATED_BYTES: usize = 6_000;
 
@@ -54,6 +55,54 @@ fn snippet(text: &str, keywords: &[String]) -> String {
     }
     let excerpt = clip(&text[start..], 1_900);
     if start == 0 { excerpt } else { format!("[前文省略]…{excerpt}") }
+}
+
+pub fn build_incremental(
+    store: &Store,
+    conversation: &str,
+    after_sequence: i64,
+    exclude_agent: &str,
+    exclude_item_id: Option<&str>,
+) -> Result<String, String> {
+    let connection = store.connect()?;
+    let mut statement = connection
+        .prepare(
+            "SELECT sequence,role,agent,item_id,text FROM codex_messages
+             WHERE conversation_id=?1 AND sequence>?2 AND role IN ('user','assistant')
+             ORDER BY sequence ASC LIMIT 30",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map(params![conversation, after_sequence], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut output = String::new();
+    for (_seq, role, agent, item_id, text) in rows {
+        if role == "assistant" && agent == exclude_agent {
+            continue;
+        }
+        if exclude_item_id.is_some_and(|id| id == item_id) {
+            continue;
+        }
+        if INCREMENTAL_BYTES.saturating_sub(output.len()) <= 100 {
+            break;
+        }
+        append(
+            &mut output,
+            &format!("{role} / {agent} / 消息 {item_id}：\n{}", clip(&text, 2_000)),
+            INCREMENTAL_BYTES,
+        );
+    }
+    Ok(output.trim().to_owned())
 }
 
 pub fn build(store: &Store, conversation: &str, query: &str) -> Result<String, String> {

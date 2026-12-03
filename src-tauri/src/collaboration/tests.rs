@@ -995,3 +995,134 @@ fn finalize_if_quiescent_checks_and_updates_atomically() {
     assert!(!finalize_if_quiescent(&store, "task").unwrap());
     assert_eq!(task(&store, "task").unwrap().status, "cancelled");
 }
+
+#[test]
+fn continuation_prompt_uses_live_provider_thread_and_incremental_group_messages() {
+    let (_dir, store, group) = fixture();
+    store
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM group_task_inputs", [])
+        .unwrap();
+
+    // Seed an older group message before Turn 1.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'old-msg','user','旧背景讨论内容','codex')",
+            [&group],
+        )
+        .unwrap();
+    enqueue(&store, "codex", "turn-1-msg");
+
+    let captured_prompts: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let providers = Providers::default();
+    let run_tick = || {
+        tick_with(
+            &store,
+            "task",
+            &|t| providers.snapshot(t),
+            &|t, p| {
+                captured_prompts.borrow_mut().push(p.to_owned());
+                providers.send(&store, t, p)?;
+                // Persist provider thread_id just like real codex runtime does.
+                store
+                    .connect()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO codex_sessions(conversation_id,thread_id,model,runtime_version,provider,status,turn_id)
+                         VALUES(?1,'th-codex-live','model','1.0','openai','running','turn-1')
+                         ON CONFLICT(conversation_id) DO UPDATE SET thread_id=excluded.thread_id,status='running'",
+                        [&t.conversation_id],
+                    )
+                    .unwrap();
+                Ok(())
+            },
+            &|t| providers.cancel(t),
+        )
+        .unwrap()
+    };
+
+    // Turn 1: no live provider thread yet -> full bootstrap prompt.
+    assert!(run_tick());
+    assert_eq!(captured_prompts.borrow().len(), 1);
+    assert!(captured_prompts.borrow()[0].contains("本次最初目标："));
+    assert!(captured_prompts.borrow()[0].contains("旧背景讨论内容"));
+
+    // Finish Turn 1 (member_status clears group_task_members.thread_id = NULL,
+    // while codex_sessions retains thread_id='th-codex-live').
+    providers.finish(&store, &group, "codex", "Codex 第一轮自己的回复");
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE codex_sessions SET status='completed' WHERE conversation_id=?1",
+            [&group],
+        )
+        .unwrap();
+    // Another member speaks while/after Codex finishes.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'ds-reply-1','assistant','DeepSeek 提出的新观点：采用增量游标','deepseek')",
+            [&group],
+        )
+        .unwrap();
+    assert!(!run_tick());
+    assert!(member_task(&store, "task", "codex").unwrap().thread_id.is_none());
+
+    // Turn 2: enqueue follow-up user message and resume task.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE group_tasks SET status='running' WHERE id='task'",
+            [],
+        )
+        .unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'turn-2-msg','user','请基于 DeepSeek 观点细化实现','codex')",
+            [&group],
+        )
+        .unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text) VALUES('task','turn-2-msg','codex','model','请基于 DeepSeek 观点细化实现')",
+            [],
+        )
+        .unwrap();
+    assert!(run_tick());
+    assert_eq!(captured_prompts.borrow().len(), 2);
+    let turn2 = captured_prompts.borrow()[1].clone();
+    assert!(turn2.contains("延续当前会话"), "expected slim continuation prompt, got: {turn2}");
+    assert!(!turn2.contains("本次最初目标："), "continuation prompt should not repeat bootstrap objective");
+    assert!(!turn2.contains("旧背景讨论内容"), "continuation prompt should not repeat pre-turn-1 history");
+    assert!(!turn2.contains("Codex 第一轮自己的回复"), "continuation prompt should skip member's own previous reply");
+    assert!(turn2.contains("DeepSeek 提出的新观点：采用增量游标"), "continuation prompt must include incremental peer messages");
+
+    // Turn 3: simulate rollover deleting codex_sessions -> automatically falls back to full bootstrap.
+    providers.finish(&store, &group, "codex", "Codex 第二轮回复");
+    store
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM codex_sessions WHERE conversation_id=?1", [&group])
+        .unwrap();
+    assert!(!run_tick());
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_tasks SET status='running' WHERE id='task'", [])
+        .unwrap();
+    enqueue(&store, "codex", "turn-3-after-rollover");
+    assert!(run_tick());
+    assert_eq!(captured_prompts.borrow().len(), 3);
+    let turn3 = captured_prompts.borrow()[2].clone();
+    assert!(turn3.contains("本次最初目标："), "after rollover, prompt must fall back to full bootstrap");
+}
