@@ -121,6 +121,7 @@
 :root[data-theme="dark"] .composer {
   background: #111827;
   border-color: #334155;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
 }
 
 :root[data-theme="dark"] .composer textarea {
@@ -159,6 +160,26 @@
   background: #312e81;
   border-color: #4338ca;
   color: #f8fafc;
+}
+
+:root[data-theme="dark"] .user-bubble-fade {
+  background: linear-gradient(to bottom, rgba(49, 46, 129, 0), #312e81 82%);
+}
+
+:root[data-theme="dark"] .user-bubble-collapse-bar {
+  border-top-color: rgba(165, 180, 252, 0.22);
+}
+
+:root[data-theme="dark"] .user-bubble-collapse-hint {
+  color: #c7d2fe;
+}
+
+:root[data-theme="dark"] .user-bubble-collapse-toggle {
+  color: #e0e7ff;
+}
+
+:root[data-theme="dark"] .user-bubble-collapse-toggle:hover {
+  background: rgba(165, 180, 252, 0.14);
 }
 
 :root[data-theme="dark"] .message-bubble pre,

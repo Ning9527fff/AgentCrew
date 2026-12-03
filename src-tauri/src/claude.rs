@@ -444,6 +444,7 @@ impl Runtime {
                     &text_owned,
                     "--output-format",
                     "stream-json",
+                    "--include-partial-messages",
                     "--verbose",
                     "--permission-mode",
                     "bypassPermissions",
@@ -498,8 +499,11 @@ impl Runtime {
             }
             crate::events::emit_conversation_sync(&logical_cid);
 
-            let msg_item = format!("claude:msg:{turn_owned}");
-            let mut emitted_text = String::new();
+            let mut msg_seq: usize = 0;
+            let mut msg_item = format!("claude:msg:{turn_owned}:{msg_seq}");
+            let mut current_msg_text = String::new();
+            let mut any_emitted_text = false;
+            let mut saw_tool_in_msg = false;
             let mut had_error: Option<String> = None;
 
             if let Some(stdout) = child.stdout.take() {
@@ -523,19 +527,74 @@ impl Runtime {
                     }
 
                     match kind {
+                        "stream_event" => {
+                            let event = &val["event"];
+                            match event["type"].as_str().unwrap_or("") {
+                                "message_start" => {
+                                    if saw_tool_in_msg || !current_msg_text.is_empty() {
+                                        msg_seq += 1;
+                                        msg_item = format!("claude:msg:{turn_owned}:{msg_seq}");
+                                        current_msg_text.clear();
+                                        saw_tool_in_msg = false;
+                                    }
+                                }
+                                "content_block_delta" => {
+                                    let delta = &event["delta"];
+                                    match delta["type"].as_str().unwrap_or("") {
+                                        "text_delta" => {
+                                            if let Some(chunk) = delta["text"].as_str() {
+                                                if !chunk.is_empty() {
+                                                    current_msg_text.push_str(chunk);
+                                                    any_emitted_text = true;
+                                                    let _ = save_message(
+                                                        &store,
+                                                        &conv_owned,
+                                                        &msg_item,
+                                                        "assistant",
+                                                        chunk,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        "thinking_delta" => {
+                                            if let Some(chunk) = delta["thinking"].as_str() {
+                                                if !chunk.is_empty() {
+                                                    let idx = event["index"].as_u64().unwrap_or(0);
+                                                    let tid = format!("claude:think:{turn_owned}:{msg_seq}:{idx}");
+                                                    let _ = save_message(
+                                                        &store,
+                                                        &conv_owned,
+                                                        &tid,
+                                                        "thinking",
+                                                        chunk,
+                                                        true,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         "assistant" => {
                             if let Some(blocks) = val["message"]["content"].as_array() {
                                 for (idx, block) in blocks.iter().enumerate() {
                                     match block["type"].as_str().unwrap_or("") {
                                         "text" => {
                                             if let Some(t) = block["text"].as_str() {
-                                                let delta = if t.starts_with(&emitted_text) {
-                                                    &t[emitted_text.len()..]
-                                                } else {
+                                                let delta = if t.starts_with(&current_msg_text) {
+                                                    &t[current_msg_text.len()..]
+                                                } else if current_msg_text.is_empty() {
                                                     t
+                                                } else {
+                                                    ""
                                                 };
                                                 if !delta.is_empty() {
-                                                    emitted_text.push_str(delta);
+                                                    current_msg_text.push_str(delta);
+                                                    any_emitted_text = true;
                                                     let _ = save_message(
                                                         &store,
                                                         &conv_owned,
@@ -550,7 +609,7 @@ impl Runtime {
                                         "thinking" => {
                                             if let Some(thinking) = block["thinking"].as_str() {
                                                 if !thinking.trim().is_empty() {
-                                                    let tid = format!("claude:think:{turn_owned}:{idx}");
+                                                    let tid = format!("claude:think:{turn_owned}:{msg_seq}:{idx}");
                                                     let _ = save_message(
                                                         &store,
                                                         &conv_owned,
@@ -563,6 +622,7 @@ impl Runtime {
                                             }
                                         }
                                         "tool_use" => {
+                                            saw_tool_in_msg = true;
                                             let tool_id = block["id"]
                                                 .as_str()
                                                 .unwrap_or("tool");
@@ -594,10 +654,11 @@ impl Runtime {
                                     .as_str()
                                     .map(str::to_owned)
                                     .or_else(|| Some("Claude Code 执行失败".to_owned()));
-                            } else if emitted_text.is_empty() {
+                            } else if !any_emitted_text {
                                 if let Some(res_text) = val["result"].as_str() {
                                     if !res_text.trim().is_empty() {
-                                        emitted_text.push_str(res_text);
+                                        current_msg_text.push_str(res_text);
+                                        any_emitted_text = true;
                                         let _ = save_message(
                                             &store,
                                             &conv_owned,

@@ -154,11 +154,13 @@
 .session-chat .message-meta > strong { font-size: 12px; font-weight: 550; }
 .session-chat .message-meta time { font-size: 10px; }
 .session-chat .message-bubble { font-size: 14px; line-height: 1.9; }
-.session-chat .outgoing .message-bubble { padding: 11px 16px; background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 12px 3px 12px 12px; }
+.session-chat .outgoing .message-bubble { padding: 11px 16px; background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 16px 4px 16px 16px; }
+.session-chat .outgoing .user-collapsible-bubble.is-collapsible { padding: 0; }
+.session-chat .outgoing .user-collapsible-bubble.is-collapsible .user-bubble-body-wrap { padding: 11px 16px 8px; }
 .session-chat .outgoing > .avatar { margin-top: 0; }
 .session-chat .composer-area { padding: 8px 28px 16px; }
-.session-chat .composer { border: 1px solid #cbd5e1; border-radius: 12px; background: #ffffff; padding: 12px 14px; }
-.session-chat .composer:focus-within { border-color: #6366f1; box-shadow: 0 0 0 3px #4f46e514; }
+.session-chat .composer { border: 1px solid #cbd5e1; border-radius: 16px; background: #ffffff; padding: 12px 14px; box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05); }
+.session-chat .composer:focus-within { border-color: #6366f1; box-shadow: 0 6px 24px rgba(79, 70, 229, 0.10), 0 0 0 3px #4f46e514; }
 .session-chat .composer-editor { font-size: 13px; line-height: 1.7; }
 .session-chat .composer textarea { min-height: 61px; }
 .session-chat .send-button { width: 30px; height: 30px; border-radius: 8px; }

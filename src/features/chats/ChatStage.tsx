@@ -84,6 +84,61 @@ function MessageCopyButton({ text, onNotify }: { text: string; onNotify: (messag
     </button>
   );
 }
+
+const USER_BUBBLE_COLLAPSED_HEIGHT = 160;
+const USER_BUBBLE_OVERFLOW_THRESHOLD = 216;
+
+function CollapsibleUserBubble({ text, children }: { text: string; children: ReactNode }) {
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = el.scrollHeight > USER_BUBBLE_OVERFLOW_THRESHOLD;
+      setOverflows(prev => (prev === next ? prev : next));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text]);
+
+  const charCount = useMemo(() => text.replace(/\s+/g, "").length, [text]);
+  const collapsed = overflows && !expanded;
+
+  return (
+    <div className={`message-bubble user-collapsible-bubble${overflows ? " is-collapsible" : ""}${expanded ? " is-expanded" : ""}`}>
+      <div className="user-bubble-body-wrap">
+        <div
+          ref={bodyRef}
+          className="user-bubble-body"
+          style={collapsed ? { maxHeight: USER_BUBBLE_COLLAPSED_HEIGHT } : undefined}
+        >
+          {children}
+        </div>
+        {collapsed && <div className="user-bubble-fade" aria-hidden="true" />}
+      </div>
+      {overflows && (
+        <div className="user-bubble-collapse-bar">
+          <span className="user-bubble-collapse-hint">长消息 · 约 {charCount} 字</span>
+          <button
+            type="button"
+            className="user-bubble-collapse-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(v => !v)}
+          >
+            <span>{expanded ? "收起" : "展开全部"}</span>
+            <Icon name="down" size={13} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 const drafts = new Map<string, { text: string; files: Attachment[]; reply: Reply | null }>();
 export function discardSessionDraft(session: GroupSession | PrivateSession | ProjectSession) {
   const key = "group_id" in session
@@ -302,6 +357,7 @@ export default function ChatStage(p: Props) {
   }, [mentions]);
   const [skillQuery, setSkillQuery] = useState<string | null>(null);
   const [skills, setSkills] = useState<Skill[]>([]);
+  const [skillsLoaded, setSkillsLoaded] = useState(false);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [skillIndex, setSkillIndex] = useState(0);
@@ -439,7 +495,14 @@ export default function ChatStage(p: Props) {
   }
   const recipients = group ? messageRecipients(text, members) : [agent];
   const { segments: mentionParts, matched: matchedMentions } = mentionSegments(text, members);
-  const skillSpans = useMemo(() => skillCommandSpans(text), [text]);
+  const knownSkillNames = useMemo(() => new Set(skills.map(skill => skill.name)), [skills]);
+  const skillSpans = useMemo(() => {
+    const rawSpans = skillCommandSpans(text);
+    if (!desktop || skillsLoaded) {
+      return rawSpans.filter(span => knownSkillNames.has(span.name));
+    }
+    return [];
+  }, [text, skillsLoaded, knownSkillNames]);
   const hasComposerHighlight = matchedMentions.length > 0 || skillSpans.length > 0;
   const composerParts = useMemo(() => {
     if (!hasComposerHighlight) return [];
@@ -571,16 +634,35 @@ export default function ChatStage(p: Props) {
     };
   }, [activeTurnSig, liveDiffConversationId, liveDiffWorkspacePath]);
 
-  const visibleMessages = useMemo(
-    () =>
-      baseVisibleMessages.map(m => {
-        if (m.role !== "assistant" || !m.active) return m;
-        const liveGit = liveTurnDiffs[m.id];
-        if (!liveGit) return m;
-        return { ...m, turnDiff: liveGit };
-      }),
-    [baseVisibleMessages, liveTurnDiffs],
-  );
+  const visibleMessages = useMemo(() => {
+    const mapped = baseVisibleMessages.map(m => {
+      if (m.role !== "assistant" || !m.active) return m;
+      const liveGit = liveTurnDiffs[m.id];
+      if (!liveGit) return m;
+      return { ...m, turnDiff: liveGit };
+    });
+    const last = mapped.at(-1);
+    const needsPendingReply =
+      !group &&
+      busy &&
+      !snapshot.delegation_active &&
+      last?.role === "user" &&
+      !mapped.some(m => m.role === "assistant" && m.active);
+    if (needsPendingReply && last) {
+      mapped.push({
+        id: `pending-reply:${last.id}`,
+        role: "assistant",
+        agent: executingAgent,
+        text: "",
+        created_at: last.created_at,
+        activity: [],
+        startedAt: last.created_at,
+        endedAt: null,
+        active: true,
+      });
+    }
+    return mapped;
+  }, [baseVisibleMessages, liveTurnDiffs, group, busy, snapshot.delegation_active, executingAgent]);
   const timelineTurns = useMemo(
     () => buildTimelineTurns(visibleMessages, {
       isGroup: !!group,
@@ -731,15 +813,38 @@ export default function ChatStage(p: Props) {
   useEffect(() => {
     if (skillsOpen) document.getElementById(`skill-option-${Math.min(skillIndex, skillItems.length - 1)}`)?.scrollIntoView({ block: "nearest" });
   }, [skillsOpen, skillIndex, skillItems.length]);
+  const skillsScopeKeyRef = useRef("");
   useEffect(() => {
-    if (!skillsOpen) return;
     let disposed = false;
-    setSkills([]); setSkillsError(null); setSkillsLoading(true); setSkillIndex(0);
-    if (!desktop) { setSkillsLoading(false); return; }
+    const nextKey = `${scopeKey}\0${agent}`;
+    const scopeChanged = skillsScopeKeyRef.current !== nextKey;
+    skillsScopeKeyRef.current = nextKey;
+    setSkillsError(null);
+    if (scopeChanged) {
+      setSkills([]);
+      setSkillsLoaded(false);
+    }
+    if (skillsOpen) {
+      setSkillsLoading(true);
+      setSkillIndex(0);
+    } else if (!scopeChanged) {
+      return;
+    }
+    if (!desktop) {
+      setSkillsLoaded(true);
+      setSkillsLoading(false);
+      return;
+    }
     invoke<Skill[]>("skills_list", { ...scope, agent }).then(items => {
-      if (!disposed) setSkills(items);
-    }).catch(cause => { if (!disposed) setSkillsError(String(cause)); })
-      .finally(() => { if (!disposed) setSkillsLoading(false); });
+      if (!disposed) {
+        setSkills(items);
+        setSkillsLoaded(true);
+      }
+    }).catch(cause => {
+      if (!disposed && skillsOpen) setSkillsError(String(cause));
+    }).finally(() => {
+      if (!disposed) setSkillsLoading(false);
+    });
     return () => { disposed = true; };
   }, [scopeKey, agent, skillsOpen]);
   function updateCommands(value: string, cursor: number, opts?: { isDelete?: boolean; fromSelect?: boolean }) {
@@ -977,7 +1082,46 @@ export default function ChatStage(p: Props) {
         {!hasMessages && <div className="conversation-welcome"><div className={`welcome-mark ${group ? "group-mark" : ""}`}>{group ? <Icon name="group" size={37} /> : <Icon name="spark" size={37} />}</div><h2>{p.isDraft || p.session ? "一个需求，一段新对话" : group ? "围绕一个目标，一起讨论。" : "今天，想一起完成什么？"}</h2><p>{p.isDraft ? "直接输入你的需求，发送首条消息后将自动创建并命名会话。" : p.session ? p.session.archived ? "这个会话已归档，恢复后可继续讨论。" : "告诉成员这次要完成什么。这个会话从空上下文开始。" : group ? "直接发消息，成员会一起协调分工；@ 谁就只交给谁。" : `讨论一个想法，写一段代码，或把手头的事情交给 ${agentName(agent)}。`}</p><div className="prompt-suggestions">{(group ? ["一起梳理这个需求", "帮我检查一下方案"] : ["帮我理清一个想法", "一起开始一个新任务", "帮我检查一段代码"]).map(prompt => <button disabled={!!p.session?.archived} key={prompt} onClick={() => { setText(prompt); input.current?.focus(); }}>{prompt}<Icon name="right" size={14} /></button>)}</div></div>}
         {visibleMessages.map(message => {
           const attachedTasks = !group ? (snapshot.delegated_tasks ?? []).filter(dt => dt.parent_message_id === message.id) : [];
-          return <div key={message.id} className={`message-group-block${flashingTurnId === message.id ? " is-turn-flash" : ""}`} data-turn-id={message.role === "user" ? message.id : undefined}><article className={`message-row ${message.role === "user" ? "outgoing" : "incoming"}`}><Avatar agent={message.role === "user" ? "me" : message.agent ?? agent} /><div className="message-content"><div className="message-meta"><strong>{author(message)}</strong><time>{clock(message.created_at)}</time><div className="message-actions"><button type="button" disabled={!message.text} onClick={() => quote(message)} aria-label={`回复${message.role === "user" ? "我的" : `${author(message)} 的`}消息`} title="回复"><Icon name="reply" size={14} /></button>{message.role === "assistant" && message.text && desktop && <button type="button" onClick={() => setArchiveTarget({ title: `${title} 结论沉淀`, content: message.text.trim() })} aria-label="沉淀到知识库" title="沉淀到知识库（写入 00-inbox/）"><Icon name="download" size={14} /></button>}{message.role === "assistant" && desktop && <button type="button" onClick={() => void handleForkMessage(message.id)} aria-label="从这里分叉" title="从这里分叉新会话（带入截至本条消息的摘要）"><Icon name="gitBranch" size={14} /></button>}<MessageCopyButton text={message.text} onNotify={notify} /></div></div>{message.role === "assistant" && <TaskActivity block={message} />}{message.text && <div className="message-bubble"><MessageBody text={message.text.trimEnd()} members={members} plainUser={message.role === "user"} onOpenFile={openFilePreview} workspacePath={project?.primary_root ?? snapshot.session?.workspace_path} onNotify={notify} /></div>}{message.role === "assistant" && message.turnDiff && <TurnDiffCard summary={message.turnDiff} active={panel === "diff" && diffTurnId === message.id} activeFile={panel === "diff" && diffTurnId === message.id ? diffFile : null} onViewDiff={filePath => openTurnDiff(message.id, filePath)} onNotify={notify} onReverted={() => setDiffRefresh(v => v + 1)} />}</div></article>{attachedTasks.length > 0 && <div className="delegated-task-list">{attachedTasks.map(dt => <DelegatedTaskCard key={dt.id} task={dt} />)}</div>}</div>;
+          const isUser = message.role === "user";
+          const showAssistantAvatar = !isUser && !!group;
+          const isSingleChat = !group;
+          const bodyNode = message.text ? (
+            <MessageBody text={message.text.trimEnd()} members={members} plainUser={isUser} onOpenFile={openFilePreview} workspacePath={project?.primary_root ?? snapshot.session?.workspace_path} onNotify={notify} />
+          ) : null;
+          const actionButtons = (
+            <div className="message-actions">
+              <button type="button" disabled={!message.text} onClick={() => quote(message)} aria-label={`回复${isUser ? "我的" : `${author(message)} 的`}消息`} title="回复"><Icon name="reply" size={14} /></button>
+              {!isUser && message.text && desktop && <button type="button" onClick={() => setArchiveTarget({ title: `${title} 结论沉淀`, content: message.text.trim() })} aria-label="沉淀到知识库" title="沉淀到知识库（写入 00-inbox/）"><Icon name="download" size={14} /></button>}
+              {!isUser && desktop && <button type="button" onClick={() => void handleForkMessage(message.id)} aria-label="从这里分叉" title="从这里分叉新会话（带入截至本条消息的摘要）"><Icon name="gitBranch" size={14} /></button>}
+              <MessageCopyButton text={message.text} onNotify={notify} />
+            </div>
+          );
+          return (
+            <div key={message.id} className={`message-group-block${flashingTurnId === message.id ? " is-turn-flash" : ""}`} data-turn-id={isUser ? message.id : undefined}>
+              <article className={`message-row ${isUser ? "outgoing" : "incoming"}${isSingleChat ? " is-minimal" : ""}`}>
+                {showAssistantAvatar && <Avatar agent={message.agent ?? agent} />}
+                <div className="message-content">
+                  {!isSingleChat && !isUser && (
+                    <div className="message-meta">
+                      <strong>{author(message)}</strong>
+                      <time>{clock(message.created_at)}</time>
+                      {actionButtons}
+                    </div>
+                  )}
+                  {!isUser && <TaskActivity block={message} />}
+                  {bodyNode && (isUser ? <CollapsibleUserBubble text={message.text.trimEnd()}>{bodyNode}</CollapsibleUserBubble> : <div className="message-bubble">{bodyNode}</div>)}
+                  {!isUser && message.turnDiff && <TurnDiffCard summary={message.turnDiff} active={panel === "diff" && diffTurnId === message.id} activeFile={panel === "diff" && diffTurnId === message.id ? diffFile : null} onViewDiff={filePath => openTurnDiff(message.id, filePath)} onNotify={notify} onReverted={() => setDiffRefresh(v => v + 1)} />}
+                  {(isUser || (isSingleChat && (!message.active || !!message.text))) && (
+                    <div className={`message-footer${isUser ? " is-outgoing" : ""}`}>
+                      {actionButtons}
+                      <time>{clock(message.created_at)}</time>
+                    </div>
+                  )}
+                </div>
+              </article>
+              {attachedTasks.length > 0 && <div className="delegated-task-list">{attachedTasks.map(dt => <DelegatedTaskCard key={dt.id} task={dt} />)}</div>}
+            </div>
+          );
         })}
         {!group && (snapshot.delegated_tasks ?? []).filter(dt => !visibleMessages.some(m => m.id === dt.parent_message_id)).map(dt => <div key={dt.id} className="delegated-task-list"><DelegatedTaskCard task={dt} /></div>)}
       </div>
