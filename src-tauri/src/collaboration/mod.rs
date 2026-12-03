@@ -653,6 +653,29 @@ pub fn start_instances_with_wiki_refs(
         }
         return Ok(json!({"stopped":true}));
     }
+    enqueue_group_user_message(
+        store,
+        group,
+        codex_model,
+        deepseek_model,
+        text,
+        models,
+        wiki_refs,
+        previous,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_group_user_message(
+    store: &Store,
+    group: &str,
+    codex_model: &str,
+    deepseek_model: &str,
+    text: &str,
+    models: &std::collections::BTreeMap<String, String>,
+    wiki_refs: Option<&[crate::wiki::ExplicitWikiRef]>,
+    previous: Option<Task>,
+) -> Result<Value, String> {
     let recipients = message_recipients_with(store, group, text)?;
     for recipient in &recipients {
         store.validate_group_target(group, recipient)?;
@@ -691,6 +714,24 @@ pub fn start_instances_with_wiki_refs(
         )
         .map_err(|e| e.to_string())?;
     }
+    let mut cancelled_total: usize = 0;
+    let mut cancelled_agents: Vec<String> = Vec::new();
+    if continuing.is_some() {
+        for recipient in &recipients {
+            let cancelled = tx
+                .execute(
+                    "UPDATE group_task_inputs SET status='cancelled'
+                     WHERE task_id=?1 AND target_agent=?2 AND status='queued'
+                       AND source_agent!='user' AND resume_input_id IS NULL",
+                    params![id, recipient],
+                )
+                .map_err(|e| e.to_string())?;
+            if cancelled > 0 {
+                cancelled_total += cancelled;
+                cancelled_agents.push(recipient.clone());
+            }
+        }
+    }
     let message = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'user',?3,?4)", params![group,message,text,recipients[0]]).map_err(|e|e.to_string())?;
     for recipient in &recipients {
@@ -699,6 +740,16 @@ pub fn start_instances_with_wiki_refs(
     }
     tx.execute("UPDATE group_tasks SET status=CASE WHEN status='paused' THEN 'paused' ELSE 'running' END,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1", [&id]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    if cancelled_total > 0 {
+        let members = cancelled_agents.join("、");
+        note(
+            &*store.connect()?,
+            group,
+            &format!(
+                "已作废插话前尚未开始的 {cancelled_total} 条旧派发（{members}）。正在执行的任务不受影响，如需中断请点击停止。"
+            ),
+        )?;
+    }
     if let Some(refs) = wiki_refs.filter(|r| !r.is_empty()) {
         crate::wiki::set_pending_group_refs_for_recipients(group, &message, &recipients, refs);
     }
@@ -787,16 +838,26 @@ fn cancel_member(app: &tauri::AppHandle, store: &Store, current: &Task) -> Resul
     Ok(())
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let excerpt: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{excerpt}...")
+    } else {
+        excerpt
+    }
+}
+
 fn prepare_input(store: &Store, current: &Task) -> Result<bool, String> {
     let mut connection = store.connect()?;
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let input: Option<(i64,String,String,String,String)> = tx.query_row(
-        "SELECT id,message_id,model,text,source_agent FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='queued' AND next_attempt_at<=unixepoch() AND generation=(SELECT generation FROM group_tasks WHERE id=task_id) ORDER BY (source_agent='user') DESC,id LIMIT 1", params![current.id,current.current_agent],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    let input: Option<(i64,String,String,String,String,Option<i64>)> = tx.query_row(
+        "SELECT id,message_id,model,text,source_agent,resume_input_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='queued' AND next_attempt_at<=unixepoch() AND generation=(SELECT generation FROM group_tasks WHERE id=task_id) ORDER BY (source_agent='user') DESC,id LIMIT 1", params![current.id,current.current_agent],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     ).optional().map_err(|e|e.to_string())?;
-    let Some((id, message, model, text, source)) = input else {
+    let Some((id, message, model, text, source, resume_input_id)) = input else {
         return Ok(false);
     };
     let prompt = if source == "user" {
@@ -810,7 +871,46 @@ fn prepare_input(store: &Store, current: &Task) -> Result<bool, String> {
         };
         format!("本轮处理用户消息 {message}，你是 {}。{routing}这是用户亲自补充的指令；如与原目标或其他 Agent 的提议冲突，以用户的新消息为准。\n\n{text}",current.current_agent)
     } else {
-        decode_dispatch_return_to(&text).1.to_string()
+        let base = decode_dispatch_return_to(&text).1.to_string();
+        if let Some(resume_id) = resume_input_id {
+            let latest_user_interjection: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT message_id, text FROM group_task_inputs
+                     WHERE task_id=?1 AND source_agent='user' AND id>?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![current.id, resume_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((interject_msg_id, interject_text)) = latest_user_interjection {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT target_agent FROM group_task_inputs
+                         WHERE task_id=?1 AND message_id=?2 AND source_agent='user'
+                         ORDER BY id",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let targets: Vec<String> = stmt
+                    .query_map(params![current.id, interject_msg_id], |r| r.get(0))
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?;
+                let target_label = if targets.is_empty() {
+                    "群成员".to_owned()
+                } else {
+                    targets.join("、")
+                };
+                let excerpt = truncate_chars(interject_text.trim(), 200);
+                format!(
+                    "【注意】这份回执对应用户插话之前你派发的任务。用户之后已发来新消息（发给 {target_label}），请以用户最新消息为准，本回执只作参考资料；如与新方向冲突，不要按回执继续推进旧任务。\n用户最新插话（发给 {target_label}）：{excerpt}\n\n{base}"
+                )
+            } else {
+                base
+            }
+        } else {
+            base
+        }
     };
     let attempt = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO agent_attempts(id,input_id,generation,phase) SELECT ?2,id,generation,'reserved' FROM group_task_inputs WHERE id=?1",params![id,attempt]).map_err(|e|e.to_string())?;

@@ -1786,3 +1786,267 @@ fn parse_dispatch_blocks_ignores_nested_fences_and_blockquotes() {
     assert_eq!(mixed_reqs[0].to, "gemini");
     assert_eq!(mixed_reqs[0].instruction, "真正的派发任务");
 }
+
+#[test]
+fn interjection_mentioning_gemini_cancels_only_gemini_queued_dispatches() {
+    let (_dir, store, group) = three_member_fixture();
+    let models: BTreeMap<String, String> = [
+        ("codex".into(), "model".into()),
+        ("deepseek".into(), "model".into()),
+        ("gemini".into(), "model".into()),
+    ]
+    .into_iter()
+    .collect();
+    {
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,parent_input_id) VALUES('task','d-1','gemini','model','旧派发给 gemini','deepseek','queued',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,parent_input_id) VALUES('task','d-1','codex','model','旧派发给 codex','deepseek','queued',1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let prev = latest(&store, &group).unwrap();
+    enqueue_group_user_message(
+        &store,
+        &group,
+        "model",
+        "model",
+        "@Gemini 换个方向先看性能",
+        &models,
+        None,
+        prev,
+    )
+    .unwrap();
+
+    let conn = store.connect().unwrap();
+    let gemini_status: String = conn
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='d-1' AND target_agent='gemini'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let codex_status: String = conn
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='d-1' AND target_agent='codex'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gemini_status, "cancelled");
+    assert_eq!(codex_status, "queued");
+
+    let note_text: String = conn
+        .query_row(
+            "SELECT text FROM codex_messages WHERE conversation_id=?1 AND role='system' ORDER BY sequence DESC LIMIT 1",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(note_text.contains("已作废插话前尚未开始的 1 条旧派发（gemini）"));
+    assert!(!note_text.contains("codex"));
+}
+
+#[test]
+fn broadcast_interjection_cancels_all_queued_dispatches_and_skips_note_when_zero() {
+    let (_dir, store, group) = three_member_fixture();
+    let models: BTreeMap<String, String> = [
+        ("codex".into(), "model".into()),
+        ("deepseek".into(), "model".into()),
+        ("gemini".into(), "model".into()),
+    ]
+    .into_iter()
+    .collect();
+    {
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,parent_input_id) VALUES('task','d-1','gemini','model','旧派发给 gemini','deepseek','queued',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status) VALUES('task','d-2','codex','model','接力给 codex','deepseek','queued')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let prev = latest(&store, &group).unwrap();
+    enqueue_group_user_message(
+        &store,
+        &group,
+        "model",
+        "model",
+        "大家先暂停旧方案，改成新方向",
+        &models,
+        None,
+        prev,
+    )
+    .unwrap();
+
+    let conn = store.connect().unwrap();
+    let remaining_queued_agent_dispatches: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent!='user' AND status='queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_queued_agent_dispatches, 0);
+
+    let note_text: String = conn
+        .query_row(
+            "SELECT text FROM codex_messages WHERE conversation_id=?1 AND role='system' ORDER BY sequence DESC LIMIT 1",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(note_text.contains("已作废插话前尚未开始的 2 条旧派发"));
+    assert!(note_text.contains("codex"));
+    assert!(note_text.contains("gemini"));
+    assert!(!note_text.contains("deepseek"));
+
+    // A second interjection when there are 0 queued agent dispatches must not emit another system note.
+    let system_count_before: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM codex_messages WHERE conversation_id=?1 AND role='system'",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let prev2 = latest(&store, &group).unwrap();
+    enqueue_group_user_message(
+        &store,
+        &group,
+        "model",
+        "model",
+        "补充说明一下细节",
+        &models,
+        None,
+        prev2,
+    )
+    .unwrap();
+    let system_count_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM codex_messages WHERE conversation_id=?1 AND role='system'",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(system_count_after, system_count_before);
+}
+
+#[test]
+fn interjection_preserves_selected_delivered_and_queued_receipts_and_annotates_stale_receipt() {
+    let (_dir, store, group) = three_member_fixture();
+    let models: BTreeMap<String, String> = [
+        ("codex".into(), "model".into()),
+        ("deepseek".into(), "model".into()),
+        ("gemini".into(), "model".into()),
+    ]
+    .into_iter()
+    .collect();
+
+    let lead_origin_input_id: i64;
+    {
+        let conn = store.connect().unwrap();
+        // Original user input to lead deepseek
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status) VALUES('task','u-origin','deepseek','model','原任务','user','delivered')",
+            [],
+        )
+        .unwrap();
+        lead_origin_input_id = conn.last_insert_rowid();
+        // selected row on codex
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status) VALUES('task','d-sel','codex','model','selected dispatch','deepseek','selected')",
+            [],
+        )
+        .unwrap();
+        // delivered row on gemini
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status) VALUES('task','d-del','gemini','model','delivered dispatch','deepseek','delivered')",
+            [],
+        )
+        .unwrap();
+        // queued return receipt for lead deepseek (has resume_input_id)
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,resume_input_id) VALUES('task','r-1','deepseek','model','【执行/讨论回执】gemini 已完成任务','gemini','queued',?1)",
+            [lead_origin_input_id],
+        )
+        .unwrap();
+    }
+
+    // User interjects targeting only @Gemini
+    let prev = latest(&store, &group).unwrap();
+    enqueue_group_user_message(
+        &store,
+        &group,
+        "model",
+        "model",
+        "@Gemini 请改为优先检查并发安全",
+        &models,
+        None,
+        prev,
+    )
+    .unwrap();
+
+    let conn = store.connect().unwrap();
+    let sel_status: String = conn
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='d-sel'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let del_status: String = conn
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='d-del'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let receipt_status: String = conn
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='r-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sel_status, "selected");
+    assert_eq!(del_status, "delivered");
+    assert_eq!(receipt_status, "queued");
+
+    // Lead picks up the queued receipt via prepare_input -> must carry the stale-receipt warning
+    let lead_task = member_task(&store, "task", "deepseek").unwrap();
+    assert!(prepare_input(&store, &lead_task).unwrap());
+    let updated_lead = member_task(&store, "task", "deepseek").unwrap();
+    assert!(
+        updated_lead
+            .pending_prompt
+            .starts_with("【注意】这份回执对应用户插话之前"),
+        "expected stale receipt prefix, got: {}",
+        updated_lead.pending_prompt
+    );
+    assert!(
+        updated_lead.pending_prompt.contains("gemini"),
+        "expected recipient mention in warning, got: {}",
+        updated_lead.pending_prompt
+    );
+    assert!(
+        updated_lead
+            .pending_prompt
+            .contains("@Gemini 请改为优先检查并发安全"),
+        "expected interjection excerpt in warning, got: {}",
+        updated_lead.pending_prompt
+    );
+    assert!(updated_lead
+        .pending_prompt
+        .contains("【执行/讨论回执】gemini 已完成任务"));
+}
