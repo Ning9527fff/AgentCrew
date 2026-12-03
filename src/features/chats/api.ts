@@ -50,7 +50,7 @@ export interface QueuedMessage {
   text: string;
   reasoning_effort?: string | null;
   service_tier?: string | null;
-  status: "queued" | "paused";
+  status: "queued" | "paused" | "sending";
   created_at: string;
 }
 export interface DelegatedTask {

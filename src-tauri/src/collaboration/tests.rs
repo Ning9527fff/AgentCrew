@@ -1126,3 +1126,68 @@ fn continuation_prompt_uses_live_provider_thread_and_incremental_group_messages(
     let turn3 = captured_prompts.borrow()[2].clone();
     assert!(turn3.contains("本次最初目标："), "after rollover, prompt must fall back to full bootstrap");
 }
+
+#[test]
+fn plain_mention_handoff_pauses_without_enqueueing_after_three_repeats() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+    let repeated = "@DeepSeek 请帮我继续确认这个方案";
+    for idx in 1..=3 {
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'assistant',?3,'codex')",
+            params![group, format!("codex-rep-{idx}"), repeated],
+        )
+        .unwrap();
+    }
+    let current = member_task(&store, "task", "codex").unwrap();
+    dispatch::queue_handoff(&store, &current).unwrap();
+
+    assert_eq!(task(&store, "task").unwrap().status, "paused");
+    let queued_for_deepseek: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='deepseek'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        queued_for_deepseek, 0,
+        "paused task after 3 repeated replies must not enqueue another @mention handoff"
+    );
+}
+
+#[test]
+fn plain_mention_handoff_enforces_max_dispatch_hops() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+    for idx in 0..dispatch::MAX_DISPATCH_HOPS {
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task',?1,'deepseek','model','hop','codex','delivered',0)",
+            params![format!("hop-{idx}")],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'codex-hop-overflow','assistant','@DeepSeek 再来一轮讨论','codex')",
+        [&group],
+    )
+    .unwrap();
+    let current = member_task(&store, "task", "codex").unwrap();
+    dispatch::queue_handoff(&store, &current).unwrap();
+
+    assert_eq!(task(&store, "task").unwrap().status, "paused");
+    let total_hops: u32 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent!='user'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        total_hops,
+        dispatch::MAX_DISPATCH_HOPS,
+        "plain @mention handoff must stop enqueueing once MAX_DISPATCH_HOPS is reached"
+    );
+}

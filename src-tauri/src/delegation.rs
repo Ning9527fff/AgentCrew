@@ -776,6 +776,19 @@ fn worker_tool_evidence(store: &Store, worker_conversation_id: &str) -> String {
     out
 }
 
+fn is_globally_paused(store: &Store) -> bool {
+    store
+        .connect()
+        .ok()
+        .and_then(|c| {
+            c.query_row("SELECT paused FROM app_controls WHERE id=1", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .ok()
+        })
+        .unwrap_or(false)
+}
+
 pub fn tick(app: &tauri::AppHandle) {
     let store = app.state::<Store>();
 
@@ -876,11 +889,17 @@ pub fn tick(app: &tauri::AppHandle) {
         }
     }
 
+    let paused = is_globally_paused(&store);
+
     // Step A: check watched single-chat conversations for completed lead turns containing dispatch blocks.
-    let entries: Vec<WatchEntry> = watches()
-        .lock()
-        .map(|g| g.values().cloned().collect())
-        .unwrap_or_default();
+    let entries: Vec<WatchEntry> = if paused {
+        Vec::new()
+    } else {
+        watches()
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    };
 
     for entry in entries {
         let Ok(status) = chat_queue::session_status(app, &store, &entry.lead_agent, &entry.conversation_id) else {
@@ -972,33 +991,37 @@ pub fn tick(app: &tauri::AppHandle) {
         crate::events::emit_conversation_sync(&entry.conversation_id);
     }
 
-    // Step B: launch queued delegated tasks.
-    let queued: Vec<(String, String, String, String, String, String, String)> = store
-        .connect()
-        .ok()
-        .and_then(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT id, parent_conversation_id, lead_agent, worker_agent, worker_model, worker_conversation_id, instruction
-                     FROM delegated_tasks WHERE status='queued' ORDER BY created_at ASC",
-                )
-                .ok()?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                })
-                .ok()?;
-            rows.collect::<Result<Vec<_>, _>>().ok()
-        })
-        .unwrap_or_default();
+    // Step B: launch queued delegated tasks (skipped while globally paused).
+    let queued: Vec<(String, String, String, String, String, String, String)> = if paused {
+        Vec::new()
+    } else {
+        store
+            .connect()
+            .ok()
+            .and_then(|c| {
+                let mut stmt = c
+                    .prepare(
+                        "SELECT id, parent_conversation_id, lead_agent, worker_agent, worker_model, worker_conversation_id, instruction
+                         FROM delegated_tasks WHERE status='queued' ORDER BY created_at ASC",
+                    )
+                    .ok()?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    })
+                    .ok()?;
+                rows.collect::<Result<Vec<_>, _>>().ok()
+            })
+            .unwrap_or_default()
+    };
 
     for (task_id, parent_cid, lead_agent, worker_agent, worker_model, worker_cid, instruction) in queued {
         if worker_model.trim().is_empty() {
@@ -1133,6 +1156,9 @@ pub fn tick(app: &tauri::AppHandle) {
     }
 
     // Step D: deliver receipts back to lead agent once all tasks for a parent_message_id finish.
+    if paused {
+        return;
+    }
     let pending_batches: Vec<(String, Option<String>)> = store
         .connect()
         .ok()
@@ -1659,5 +1685,26 @@ mod tests {
             false,
         ));
         assert!(!pending.contains_key("t1"));
+    }
+
+    #[test]
+    fn global_pause_flag_reflects_app_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("pause-check.sqlite")).unwrap();
+        assert!(!is_globally_paused(&store));
+
+        store
+            .connect()
+            .unwrap()
+            .execute("UPDATE app_controls SET paused=1 WHERE id=1", [])
+            .unwrap();
+        assert!(is_globally_paused(&store));
+
+        store
+            .connect()
+            .unwrap()
+            .execute("UPDATE app_controls SET paused=0 WHERE id=1", [])
+            .unwrap();
+        assert!(!is_globally_paused(&store));
     }
 }

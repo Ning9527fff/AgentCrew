@@ -583,11 +583,25 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
             "paused",
             "连续三轮重复相同回复，且本轮没有新增工具依据，已暂停自动派发。请补充要求后继续。",
         )?;
+        return Ok(());
     }
-    for next in named_mentions(store, &current.conversation_id, &text)?
+    let next_targets: Vec<String> = named_mentions(store, &current.conversation_id, &text)?
         .into_iter()
         .filter(|next| *next != current.current_agent)
-    {
+        .collect();
+    if next_targets.is_empty() {
+        return Ok(());
+    }
+    if dispatch_hop_count(&connection, &current.id)? >= MAX_DISPATCH_HOPS {
+        change(
+            store,
+            &task(store, &current.id)?,
+            "paused",
+            &format!("自动派发接力已达 {MAX_DISPATCH_HOPS} 步上限，已暂停自动派发。请核对进展后继续。"),
+        )?;
+        return Ok(());
+    }
+    for next in next_targets {
         store.validate_group_target(&current.conversation_id, &next)?;
         let model = model_for(store, &current.id, &next)?;
         if model.is_empty() {
