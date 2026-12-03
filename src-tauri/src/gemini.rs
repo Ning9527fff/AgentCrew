@@ -1149,6 +1149,7 @@ impl Runtime {
                         params![conversation_owned, turn_bg, id],
                     )
                     .map_err(|e| e.to_string())?;
+                crate::events::emit_conversation_sync(&logical_cid);
                 client.recording.store(true, Ordering::SeqCst);
                 client.turn_active.store(true, Ordering::SeqCst);
                 client.touch_activity();
