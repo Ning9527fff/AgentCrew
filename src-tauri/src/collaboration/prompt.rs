@@ -164,7 +164,11 @@ pub(super) fn build_prompt(
             ),
             format!("本轮投递内容：\n{}", limited(&current.pending_prompt, 18_000)),
         ];
-        let explicit_refs = crate::wiki::take_pending_group_refs(&current.conversation_id);
+        let explicit_refs = crate::wiki::get_pending_group_refs(
+            &current.conversation_id,
+            current.pending_source_message.as_deref(),
+            &current.current_agent,
+        );
         if let Ok(Some(wiki_ctx)) = crate::wiki::build_runtime_context(
             store,
             &current.conversation_id,
@@ -230,7 +234,11 @@ pub(super) fn build_prompt(
             limited(&previous, 6_000)
         ));
     }
-    let explicit_refs = crate::wiki::take_pending_group_refs(&current.conversation_id);
+    let explicit_refs = crate::wiki::get_pending_group_refs(
+        &current.conversation_id,
+        current.pending_source_message.as_deref(),
+        &current.current_agent,
+    );
     if let Ok(Some(wiki_ctx)) = crate::wiki::build_runtime_context(
         store,
         &current.conversation_id,

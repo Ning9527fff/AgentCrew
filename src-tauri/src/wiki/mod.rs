@@ -14,7 +14,9 @@ use std::{
 };
 
 static LOCAL_HTTP_ENDPOINT: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
-static PENDING_GROUP_REFS: OnceLock<Mutex<HashMap<String, Vec<ExplicitWikiRef>>>> = OnceLock::new();
+static PENDING_GROUP_REFS: OnceLock<
+    Mutex<HashMap<(String, String, String), Vec<ExplicitWikiRef>>>,
+> = OnceLock::new();
 static SESSION_INJECTED_HASHES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 pub const BINDING_NONE_SENTINEL: &str = "__none__";
@@ -65,22 +67,68 @@ pub fn set_local_http_endpoint(base_url: String, token: String) {
     }
 }
 
-pub fn set_pending_group_refs(conversation_id: &str, refs: Vec<ExplicitWikiRef>) {
-    if refs.is_empty() {
+pub fn set_pending_group_refs_for_recipients(
+    conversation_id: &str,
+    message_id: &str,
+    recipients: &[String],
+    refs: &[ExplicitWikiRef],
+) {
+    if refs.is_empty() || recipients.is_empty() || message_id.is_empty() {
         return;
     }
     let map = PENDING_GROUP_REFS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.lock() {
-        guard.insert(conversation_id.to_owned(), refs);
+        for recipient in recipients {
+            guard.insert(
+                (
+                    conversation_id.to_owned(),
+                    message_id.to_owned(),
+                    recipient.clone(),
+                ),
+                refs.to_vec(),
+            );
+        }
     }
 }
 
-pub fn take_pending_group_refs(conversation_id: &str) -> Vec<ExplicitWikiRef> {
+pub fn get_pending_group_refs(
+    conversation_id: &str,
+    message_id: Option<&str>,
+    target_agent: &str,
+) -> Vec<ExplicitWikiRef> {
+    let Some(msg_id) = message_id.filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
     let map = PENDING_GROUP_REFS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        guard.remove(conversation_id).unwrap_or_default()
+    if let Ok(guard) = map.lock() {
+        guard
+            .get(&(
+                conversation_id.to_owned(),
+                msg_id.to_owned(),
+                target_agent.to_owned(),
+            ))
+            .cloned()
+            .unwrap_or_default()
     } else {
         Vec::new()
+    }
+}
+
+pub fn clear_pending_group_refs(
+    conversation_id: &str,
+    message_id: Option<&str>,
+    target_agent: &str,
+) {
+    let Some(msg_id) = message_id.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let map = PENDING_GROUP_REFS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.remove(&(
+            conversation_id.to_owned(),
+            msg_id.to_owned(),
+            target_agent.to_owned(),
+        ));
     }
 }
 

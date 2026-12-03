@@ -150,3 +150,50 @@ fn mock_business_wiki_indexing_search_deprecation_and_links() {
         "expected huachen / strategic-ka hit"
     );
 }
+
+#[test]
+fn pending_group_refs_are_scoped_per_message_and_recipient() {
+    let refs = vec![ExplicitWikiRef {
+        source_id: "src-1".to_owned(),
+        rel_path: "docs/arch.md".to_owned(),
+        section: Some("Overview".to_owned()),
+    }];
+    let recipients = vec![
+        "codex".to_owned(),
+        "deepseek".to_owned(),
+        "gemini".to_owned(),
+    ];
+    set_pending_group_refs_for_recipients("grp-wiki-1", "msg-1", &recipients, &refs);
+
+    // Every concurrent recipient receives the full explicit refs without consuming others' entries.
+    for agent in &recipients {
+        let got = get_pending_group_refs("grp-wiki-1", Some("msg-1"), agent);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].rel_path, "docs/arch.md");
+    }
+
+    // Re-reading (e.g. on retryable launch failure) still returns refs until explicitly cleared.
+    assert_eq!(
+        get_pending_group_refs("grp-wiki-1", Some("msg-1"), "codex").len(),
+        1
+    );
+
+    // Clearing one recipient does not affect siblings.
+    clear_pending_group_refs("grp-wiki-1", Some("msg-1"), "codex");
+    assert!(get_pending_group_refs("grp-wiki-1", Some("msg-1"), "codex").is_empty());
+    assert_eq!(
+        get_pending_group_refs("grp-wiki-1", Some("msg-1"), "deepseek").len(),
+        1
+    );
+    assert_eq!(
+        get_pending_group_refs("grp-wiki-1", Some("msg-1"), "gemini").len(),
+        1
+    );
+
+    // Unrelated message_id gets nothing.
+    assert!(get_pending_group_refs("grp-wiki-1", Some("msg-2"), "deepseek").is_empty());
+
+    // Cleanup remaining test entries.
+    clear_pending_group_refs("grp-wiki-1", Some("msg-1"), "deepseek");
+    clear_pending_group_refs("grp-wiki-1", Some("msg-1"), "gemini");
+}

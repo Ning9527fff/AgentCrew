@@ -493,10 +493,7 @@ pub async fn agent_group_send(
                 )?;
             }
         }
-        if let Some(refs) = wiki_refs.filter(|r| !r.is_empty()) {
-            crate::wiki::set_pending_group_refs(&group_id, refs);
-        }
-        let result = crate::collaboration::start_instances(
+        let result = crate::collaboration::start_instances_with_wiki_refs(
             &app,
             &store,
             &group_id,
@@ -505,6 +502,7 @@ pub async fn agent_group_send(
             models.get("deepseek").map(String::as_str).unwrap_or(""),
             &text,
             &models,
+            wiki_refs.as_deref(),
         )?;
         crate::events::emit_conversation_sync(&group_id);
         Ok(result)

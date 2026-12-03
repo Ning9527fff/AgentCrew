@@ -564,6 +564,31 @@ pub fn start_instances(
     text: &str,
     models: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value, String> {
+    start_instances_with_wiki_refs(
+        app,
+        store,
+        group,
+        first,
+        codex_model,
+        deepseek_model,
+        text,
+        models,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_instances_with_wiki_refs(
+    app: &tauri::AppHandle,
+    store: &Store,
+    group: &str,
+    first: &str,
+    codex_model: &str,
+    deepseek_model: &str,
+    text: &str,
+    models: &std::collections::BTreeMap<String, String>,
+    wiki_refs: Option<&[crate::wiki::ExplicitWikiRef]>,
+) -> Result<Value, String> {
     if text.trim().is_empty() || text.len() > 20_000 {
         return Err("群消息请填写 1–20000 字节，较大材料请放在项目文件中。".into());
     }
@@ -626,12 +651,15 @@ pub fn start_instances(
     }
     let message = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'user',?3,?4)", params![group,message,text,recipients[0]]).map_err(|e|e.to_string())?;
-    for recipient in recipients {
-        let model = models.get(&recipient).map(String::as_str).unwrap_or("");
+    for recipient in &recipients {
+        let model = models.get(recipient).map(String::as_str).unwrap_or("");
         tx.execute("INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,generation) VALUES(?1,?2,?3,?4,?5,(SELECT generation FROM group_tasks WHERE id=?1))", params![id,message,recipient,model,text]).map_err(|e|e.to_string())?;
     }
     tx.execute("UPDATE group_tasks SET status=CASE WHEN status='paused' THEN 'paused' ELSE 'running' END,error=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1", [&id]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    if let Some(refs) = wiki_refs.filter(|r| !r.is_empty()) {
+        crate::wiki::set_pending_group_refs_for_recipients(group, &message, &recipients, refs);
+    }
     if worker_exists {
         return Ok(json!({"task_id":id,"queued":true}));
     }
@@ -877,7 +905,8 @@ fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
     let store = app.state::<Store>();
     // Keep ExecutionGate scoped strictly to provider send/cancel calls so heavy read-only I/O
     // (e.g. git status snapshots in task_results::capture) never stalls unrelated chats or queues.
-    tick_with(
+    tick_with_app(
+        Some(app),
         &store,
         id,
         &|current| provider_snapshot(app, &store, current),
@@ -914,7 +943,19 @@ fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
 }
 
 // Provider starts return after launch, so both members can remain active independently.
+#[cfg_attr(not(test), allow(dead_code))]
 fn tick_with(
+    store: &Store,
+    id: &str,
+    snapshot: &impl Fn(&Task) -> Result<Value, String>,
+    send: &impl Fn(&Task, &str) -> Result<(), String>,
+    cancel: &impl Fn(&Task) -> Result<(), String>,
+) -> Result<bool, String> {
+    tick_with_app(None, store, id, snapshot, send, cancel)
+}
+
+fn tick_with_app(
+    app: Option<&tauri::AppHandle>,
     store: &Store,
     id: &str,
     snapshot: &impl Fn(&Task) -> Result<Value, String>,
@@ -928,7 +969,7 @@ fn tick_with(
     }
     for agent in member_ids(store, id)? {
         let current = member_task(store, id, &agent)?;
-        if let Err(error) = tick_member(store, &current, snapshot, send) {
+        if let Err(error) = tick_member(app, store, &current, snapshot, send) {
             let latest_member = member_task(store, id, &agent).unwrap_or(current);
             finish_attempt(store, &latest_member, "interrupted_unknown", Some(&error))?;
             let error = match cancel(&latest_member) {
@@ -938,6 +979,11 @@ fn tick_with(
             task_results::finish(store, &latest_member, "failed")?;
             member_status(store, &latest_member, "blocked", Some(&error))?;
             store.connect()?.execute("UPDATE group_task_inputs SET status='cancelled' WHERE task_id=?1 AND target_agent=?2 AND status IN ('queued','selected')",params![id,agent]).map_err(|e|e.to_string())?;
+            crate::wiki::clear_pending_group_refs(
+                &latest_member.conversation_id,
+                latest_member.pending_source_message.as_deref(),
+                &latest_member.current_agent,
+            );
             let _ = dispatch::flush_batch_receipt_after_failure(store, &latest_member);
             note(
                 &*store.connect()?,
@@ -950,6 +996,7 @@ fn tick_with(
 }
 
 fn tick_member(
+    app: Option<&tauri::AppHandle>,
     store: &Store,
     current: &Task,
     snapshot: &impl Fn(&Task) -> Result<Value, String>,
@@ -1134,7 +1181,7 @@ fn tick_member(
     }
     let evidence = task_results::capture(&root);
     if let Err(err) = crate::context_governance::check_auto_compact_before_send(
-        None,
+        app,
         store,
         &current.conversation_id,
         &current.current_agent,
@@ -1227,6 +1274,11 @@ fn tick_member(
     tx.execute("UPDATE agent_attempts SET phase='running',native_run_id=?3 WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected' AND generation=?4)",params![current.id,current.current_agent,thread.unwrap_or(""),current.generation]).map_err(|e|e.to_string())?;
     tx.execute("UPDATE group_task_inputs SET status='delivered' WHERE task_id=?1 AND target_agent=?2 AND status='selected' AND generation=?3",params![current.id,current.current_agent,current.generation]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
+    crate::wiki::clear_pending_group_refs(
+        &current.conversation_id,
+        current.pending_source_message.as_deref(),
+        &current.current_agent,
+    );
     reset_member_watch(&current.id, &current.current_agent, start);
     Ok(())
 }
