@@ -602,8 +602,9 @@ pub fn prompt_context(
          本机当前可协作的其他 Agent 成员：{roster}。\n\
          当用户明确要求你让其他 Agent 协助、实现子模块、排查问题或只读交叉复核，或者你判断某个独立子任务由其他成员处理更合适时，请在回复末尾输出：\n\
          ```agentcrew-dispatch\n\
-         {{\"to\":\"成员id\",\"instruction\":\"精确、自包含的任务指令与相关文件路径\",\"return_to_sender\":true}}\n\
+         {{\"to\":\"成员id\",\"instruction\":\"精确、自包含的任务指令与相关文件路径\",\"mode\":\"read_only\",\"return_to_sender\":true}}\n\
          ```\n\
+         每条派发必须带 mode：方案讨论、评审、分析、只读复核用 read_only；需要修改文件用 write。\n\
          规则：\n\
          1. 子 Agent 运行在隔离上下文中，不会看到本会话完整历史，请把目标、约束与相关文件路径写清楚。\n\
          2. 对方完成后系统会自动将结果与工具记录回传给你，由你统一验收并向用户汇报。\n\

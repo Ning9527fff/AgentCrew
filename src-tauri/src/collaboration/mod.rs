@@ -51,9 +51,24 @@ fn is_write_intent_text(raw: &str) -> bool {
         body
     };
     let lower = effective.to_ascii_lowercase();
-    if ["只读", "不要修改文件", "不修改文件", "只读检查", "只读复核", "read_only", "read-only"]
-        .iter()
-        .any(|kw| lower.contains(kw))
+    if [
+        "只读",
+        "不要修改文件",
+        "不修改文件",
+        "只读检查",
+        "只读复核",
+        "read_only",
+        "read-only",
+        "讨论",
+        "方案",
+        "评审",
+        "利弊",
+        "先别改",
+        "先不要改",
+        "不要动",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
     {
         return false;
     }
@@ -84,6 +99,27 @@ fn member_input_text(
         .map_err(|e| e.to_string())
 }
 
+fn agent_has_file_tools(
+    connection: &rusqlite::Connection,
+    agent_id: &str,
+) -> Result<bool, String> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT capabilities FROM agents WHERE id=?1",
+            [agent_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(raw) = raw else {
+        return Ok(true);
+    };
+    let Ok(caps) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(true);
+    };
+    Ok(caps.get("tools").and_then(Value::as_bool) != Some(false))
+}
+
 fn workspace_write_conflict_holder(
     store: &Store,
     current: &Task,
@@ -93,6 +129,9 @@ fn workspace_write_conflict_holder(
         return Ok(None);
     }
     let connection = store.connect()?;
+    if !agent_has_file_tools(&connection, &current.current_agent)? {
+        return Ok(None);
+    }
     let Some(own_text) = member_input_text(
         &connection,
         &current.id,
@@ -126,6 +165,9 @@ fn workspace_write_conflict_holder(
         .map_err(|e| e.to_string())?;
     for row in rows {
         let (other_task_id, other_agent, other_msg) = row.map_err(|e| e.to_string())?;
+        if !agent_has_file_tools(&connection, &other_agent)? {
+            continue;
+        }
         if let Some(other_text) =
             member_input_text(&connection, &other_task_id, &other_agent, other_msg.as_deref())?
         {

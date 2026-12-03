@@ -1445,3 +1445,69 @@ fn user_interjection_targeting_one_member_preserves_inflight_return_receipts() {
         "merged receipt missing Gemini output: {lead_prompt}"
     );
 }
+
+#[test]
+fn write_intent_classification_respects_mode_strong_readonly_and_write_tasks() {
+    let readonly_dispatched =
+        "[[dispatch:return_to=deepseek]]\n来自 deepseek 的派发任务（消息 m1）。\n[mode:read_only] 本次派发为只读任务，请勿修改任何文件。\n\n重构登录模块并评估风险";
+    assert!(!is_write_intent_text(readonly_dispatched));
+    assert!(!is_write_intent_text("讨论一下登录模块怎么重构"));
+    assert!(is_write_intent_text("把登录模块重构成 xxx"));
+    assert!(is_write_intent_text("修复 bug 并检查是否要补测试"));
+}
+
+#[test]
+fn agent_without_file_tools_never_blocks_or_is_blocked_by_workspace_write_lock() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute(
+        "UPDATE agents SET capabilities='{\"tools\":false}' WHERE id='deepseek'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_tasks SET workspace_path='/tmp/ws-lock-test' WHERE id='task'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_inputs SET text='把登录模块重构成新架构' WHERE task_id='task'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_members SET status='running', source_message='first' WHERE task_id='task' AND agent='codex'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_members SET status='idle', source_message='first' WHERE task_id='task' AND agent='deepseek'",
+        [],
+    )
+    .unwrap();
+
+    // DeepSeek has tools=false -> must not be blocked by Codex holding the write lock.
+    let ds_task = member_task(&store, "task", "deepseek").unwrap();
+    assert_eq!(
+        workspace_write_conflict_holder(&store, &ds_task, "/tmp/ws-lock-test").unwrap(),
+        None
+    );
+
+    // Flip roles: DeepSeek running with tools=false must not block Codex either.
+    conn.execute(
+        "UPDATE group_task_members SET status='running' WHERE task_id='task' AND agent='deepseek'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_members SET status='idle' WHERE task_id='task' AND agent='codex'",
+        [],
+    )
+    .unwrap();
+    let codex_task = member_task(&store, "task", "codex").unwrap();
+    assert_eq!(
+        workspace_write_conflict_holder(&store, &codex_task, "/tmp/ws-lock-test").unwrap(),
+        None
+    );
+    let _ = group;
+}
