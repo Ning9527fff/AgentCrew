@@ -1511,3 +1511,107 @@ fn agent_without_file_tools_never_blocks_or_is_blocked_by_workspace_write_lock()
     );
     let _ = group;
 }
+
+#[test]
+fn parallel_batch_receipt_reports_partial_and_total_failures_clearly() {
+    // Case 1: 3-member batch where 2 succeed and 1 fails -> "部分完成" + failed member + guidance.
+    {
+        let (_dir, store, group) = four_member_fixture();
+        enqueue(&store, "deepseek", "req-partial-fail");
+        store
+            .connect()
+            .unwrap()
+            .execute("UPDATE group_task_inputs SET text='@DeepSeek 统筹评审'", [])
+            .unwrap();
+
+        let providers = Providers::default();
+        assert!(providers.tick(&store));
+        providers.finish(
+            &store,
+            &group,
+            "deepseek",
+            concat!(
+                "```agentcrew-dispatch\n",
+                "[{\"to\":\"codex\",\"instruction\":\"评审A\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                "{\"to\":\"gemini\",\"instruction\":\"评审B\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                "{\"to\":\"claude\",\"instruction\":\"评审C\",\"mode\":\"read_only\",\"return_to_sender\":true}]\n",
+                "```",
+            ),
+        );
+        assert!(providers.tick(&store));
+        assert!(providers.tick(&store));
+
+        providers.finish(&store, &group, "codex", "Codex 评审完成");
+        providers.finish(&store, &group, "gemini", "Gemini 评审完成");
+        providers.sessions.borrow_mut().get_mut("claude").unwrap()["status"] = json!("failed");
+        assert!(providers.tick(&store));
+        assert!(providers.tick(&store));
+
+        let lead_prompt = member_task(&store, "task", "deepseek").unwrap().pending_prompt;
+        assert!(
+            lead_prompt.contains("部分完成"),
+            "expected partial completion header, got: {lead_prompt}"
+        );
+        assert!(
+            lead_prompt.contains("claude"),
+            "expected failed member name in receipt, got: {lead_prompt}"
+        );
+        assert!(
+            lead_prompt.contains("失败成员的工作没有完成"),
+            "expected failure guidance in receipt, got: {lead_prompt}"
+        );
+    }
+
+    // Case 2: All 3 members fail -> Lead still receives a single "全部失败" receipt.
+    {
+        let (_dir, store, group) = four_member_fixture();
+        enqueue(&store, "deepseek", "req-all-fail");
+        store
+            .connect()
+            .unwrap()
+            .execute("UPDATE group_task_inputs SET text='@DeepSeek 统筹评审'", [])
+            .unwrap();
+
+        let providers = Providers::default();
+        assert!(providers.tick(&store));
+        providers.finish(
+            &store,
+            &group,
+            "deepseek",
+            concat!(
+                "```agentcrew-dispatch\n",
+                "[{\"to\":\"codex\",\"instruction\":\"评审A\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                "{\"to\":\"gemini\",\"instruction\":\"评审B\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                "{\"to\":\"claude\",\"instruction\":\"评审C\",\"mode\":\"read_only\",\"return_to_sender\":true}]\n",
+                "```",
+            ),
+        );
+        assert!(providers.tick(&store));
+        assert!(providers.tick(&store));
+
+        for member in ["codex", "gemini", "claude"] {
+            providers.sessions.borrow_mut().get_mut(member).unwrap()["status"] = json!("failed");
+        }
+        assert!(providers.tick(&store));
+        assert!(providers.tick(&store));
+
+        let lead_prompt = member_task(&store, "task", "deepseek").unwrap().pending_prompt;
+        assert!(
+            lead_prompt.contains("全部失败"),
+            "expected all-failed header, got: {lead_prompt}"
+        );
+        assert!(lead_prompt.contains("codex") && lead_prompt.contains("gemini") && lead_prompt.contains("claude"));
+        assert!(lead_prompt.contains("失败成员的工作没有完成"));
+
+        let receipt_count: i64 = store
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='deepseek' AND message_id LIKE 'batch-receipt:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipt_count, 1, "all-failed batch should enqueue exactly one receipt");
+    }
+}
