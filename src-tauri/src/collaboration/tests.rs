@@ -1191,3 +1191,257 @@ fn plain_mention_handoff_enforces_max_dispatch_hops() {
         "plain @mention handoff must stop enqueueing once MAX_DISPATCH_HOPS is reached"
     );
 }
+
+fn four_member_fixture() -> (tempfile::TempDir, Store, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "INSERT OR IGNORE INTO agents(id,display_name,provider_kind,runtime_kind,registration_state,availability,enabled,source,runtime_version,executable_path,capabilities,error)
+             VALUES('gemini','Gemini','gemini','acp','active','available',1,'auto','','','','');
+             INSERT OR IGNORE INTO agents(id,display_name,provider_kind,runtime_kind,registration_state,availability,enabled,source,runtime_version,executable_path,capabilities,error)
+             VALUES('claude','Claude','claude','cli','active','available',1,'auto','','','','');
+             UPDATE agents SET enabled=1,registration_state='active' WHERE id IN ('gemini','claude');",
+        )
+        .unwrap();
+    let group = store
+        .create_group_in(
+            "nested-dispatch",
+            vec!["codex".into(), "deepseek".into(), "gemini".into(), "claude".into()],
+            None,
+            &dir.path().join("groups"),
+        )
+        .unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_tasks(id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,pending_prompt) VALUES('task',?1,'nested','running','deepseek','model','model','')",
+            [&group.id],
+        )
+        .unwrap();
+    for agent in ["codex", "deepseek", "gemini", "claude"] {
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_task_members(task_id,agent,model) VALUES('task',?1,'model')",
+                [agent],
+            )
+            .unwrap();
+    }
+    (dir, store, group.id)
+}
+
+#[test]
+fn nested_sub_dispatch_blocks_parent_barrier_and_propagates_final_reply_upstream() {
+    let (_dir, store, group) = four_member_fixture();
+    enqueue(&store, "deepseek", "req-nested");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 统筹调研'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek"]);
+
+    // DeepSeek dispatches to Codex and Gemini in parallel.
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        concat!(
+            "```agentcrew-dispatch\n",
+            "[{\"to\":\"codex\",\"instruction\":\"评估架构\",\"return_to_sender\":true,\"mode\":\"read_only\"},",
+            "{\"to\":\"gemini\",\"instruction\":\"评估测试\",\"return_to_sender\":true,\"mode\":\"read_only\"}]\n",
+            "```",
+        ),
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex"]
+    );
+
+    // Codex sub-dispatches to Claude before completing its own conclusion.
+    providers.finish(
+        &store,
+        &group,
+        "codex",
+        concat!(
+            "我先请 Claude 帮查一下边界细节。\n",
+            "```agentcrew-dispatch\n",
+            "{\"to\":\"claude\",\"instruction\":\"检查边界条件\",\"return_to_sender\":true,\"mode\":\"read_only\"}\n",
+            "```",
+        ),
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex", "claude"]
+    );
+
+    // Gemini finishes while Claude is still running: DeepSeek's fan-in barrier MUST NOT fire early!
+    providers.finish(&store, &group, "gemini", "Gemini 测试评估完成：建议补充回归用例。");
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex", "claude"],
+        "parent barrier must wait for codex's sub-dispatch to claude before waking deepseek"
+    );
+
+    // Claude finishes -> receipt returns to Codex (still not DeepSeek).
+    providers.finish(&store, &group, "claude", "Claude 核查完毕：边界无竞态。");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex", "claude", "codex"]
+    );
+
+    // Codex now produces its final answer -> parent barrier releases and merges Codex's FINAL answer + Gemini's answer to DeepSeek!
+    providers.finish(&store, &group, "codex", "Codex 最终架构结论：结合 Claude 核查结果，方案可行。");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex", "claude", "codex", "deepseek"]
+    );
+    let lead_prompt = member_task(&store, "task", "deepseek").unwrap().pending_prompt;
+    assert!(
+        lead_prompt.contains("Codex 最终架构结论：结合 Claude 核查结果，方案可行。"),
+        "merged receipt should carry Codex's final reply, got: {lead_prompt}"
+    );
+    assert!(
+        lead_prompt.contains("Gemini 测试评估完成：建议补充回归用例。"),
+        "merged receipt should carry Gemini's reply, got: {lead_prompt}"
+    );
+}
+
+#[test]
+fn three_level_dispatch_chain_returns_all_the_way_to_root_lead() {
+    let (_dir, store, group) = three_member_fixture();
+    enqueue(&store, "deepseek", "req-chain");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 负责总控'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    // Level 1: DeepSeek -> Codex
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        "```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"分析实现\",\"return_to_sender\":true,\"mode\":\"read_only\"}\n```",
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    // Level 2: Codex -> Gemini
+    providers.finish(
+        &store,
+        &group,
+        "codex",
+        "```agentcrew-dispatch\n{\"to\":\"gemini\",\"instruction\":\"查资料\",\"return_to_sender\":true,\"mode\":\"read_only\"}\n```",
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    // Gemini returns to Codex
+    providers.finish(&store, &group, "gemini", "Gemini 资料核实结果：API 支持批量接口。");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "codex", "gemini", "codex"]
+    );
+    // Codex concludes and MUST automatically return upstream to DeepSeek
+    providers.finish(&store, &group, "codex", "Codex 汇总完毕：可直接采用批量接口。");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "codex", "gemini", "codex", "deepseek"]
+    );
+    let root_prompt = member_task(&store, "task", "deepseek").unwrap().pending_prompt;
+    assert!(
+        root_prompt.contains("Codex 汇总完毕：可直接采用批量接口。"),
+        "root lead should receive Codex's final upstream receipt, got: {root_prompt}"
+    );
+}
+
+#[test]
+fn user_interjection_targeting_one_member_preserves_inflight_return_receipts() {
+    let (_dir, store, group) = three_member_fixture();
+    enqueue(&store, "deepseek", "req-interject");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 主持方案评审'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        concat!(
+            "```agentcrew-dispatch\n",
+            "[{\"to\":\"codex\",\"instruction\":\"评审方案可行性\",\"return_to_sender\":true,\"mode\":\"read_only\"},",
+            "{\"to\":\"gemini\",\"instruction\":\"评审边界风险\",\"return_to_sender\":true,\"mode\":\"read_only\"}]\n",
+            "```",
+        ),
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek", "gemini", "codex"]);
+
+    // While both Codex and Gemini are in-flight, user interjects targeting only Gemini.
+    let interject_text = "@Gemini 顺便评估下性能瓶颈";
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'user-interject-1','user',?2,'user')",
+            params![group, interject_text],
+        )
+        .unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent) VALUES('task','user-interject-1','gemini','model',?1,'user')",
+            [interject_text],
+        )
+        .unwrap();
+
+    // Both in-flight turns finish; their return_to_sender receipts must NOT be swallowed.
+    providers.finish(&store, &group, "codex", "Codex 评审：整体架构可行。");
+    assert!(providers.tick(&store));
+    providers.finish(&store, &group, "gemini", "Gemini 评审：需关注并发写锁。");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+
+    let starts = providers.starts.borrow().clone();
+    assert!(
+        starts.iter().filter(|a| a.as_str() == "deepseek").count() >= 2,
+        "lead deepseek must receive merged return receipt despite mid-turn @Gemini interjection, starts={starts:?}"
+    );
+    let lead_prompt = member_task(&store, "task", "deepseek").unwrap().pending_prompt;
+    assert!(
+        lead_prompt.contains("Codex 评审：整体架构可行。"),
+        "merged receipt missing Codex output: {lead_prompt}"
+    );
+    assert!(
+        lead_prompt.contains("Gemini 评审：需关注并发写锁。"),
+        "merged receipt missing Gemini output: {lead_prompt}"
+    );
+}

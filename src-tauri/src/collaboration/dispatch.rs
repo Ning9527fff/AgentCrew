@@ -175,11 +175,174 @@ fn dispatch_hop_count(connection: &rusqlite::Connection, task_id: &str) -> Resul
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone)]
+struct TaskInputRow {
+    id: i64,
+    message_id: String,
+    target_agent: String,
+    text: String,
+    parent_input_id: Option<i64>,
+    resume_input_id: Option<i64>,
+}
+
+fn load_input_by_id(
+    connection: &rusqlite::Connection,
+    input_id: i64,
+) -> Result<Option<TaskInputRow>, String> {
+    connection
+        .query_row(
+            "SELECT id, message_id, target_agent, text, parent_input_id, resume_input_id
+             FROM group_task_inputs
+             WHERE id=?1",
+            [input_id],
+            |r| {
+                Ok(TaskInputRow {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    target_agent: r.get(2)?,
+                    text: r.get(3)?,
+                    parent_input_id: r.get(4)?,
+                    resume_input_id: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn load_current_input(
+    connection: &rusqlite::Connection,
+    current: &Task,
+) -> Result<Option<TaskInputRow>, String> {
+    let Some(msg_id) = current.pending_source_message.as_deref() else {
+        return Ok(None);
+    };
+    connection
+        .query_row(
+            "SELECT id, message_id, target_agent, text, parent_input_id, resume_input_id
+             FROM group_task_inputs
+             WHERE task_id=?1 AND message_id=?2 AND target_agent=?3
+             ORDER BY id DESC LIMIT 1",
+            params![current.id, msg_id, current.current_agent],
+            |r| {
+                Ok(TaskInputRow {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    target_agent: r.get(2)?,
+                    text: r.get(3)?,
+                    parent_input_id: r.get(4)?,
+                    resume_input_id: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+/// Follow `resume_input_id` back to the logical parent input this turn is completing.
+fn resolve_logical_input(
+    connection: &rusqlite::Connection,
+    mut input: TaskInputRow,
+) -> Result<TaskInputRow, String> {
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(input.id);
+    for _ in 0..32 {
+        let Some(resume_id) = input.resume_input_id else {
+            break;
+        };
+        if !visited.insert(resume_id) {
+            break;
+        }
+        let Some(parent) = load_input_by_id(connection, resume_id)? else {
+            break;
+        };
+        input = parent;
+    }
+    Ok(input)
+}
+
 struct BatchSibling {
+    input_id: i64,
     target_agent: String,
     status: String,
     phase: Option<String>,
     attempt_error: Option<String>,
+}
+
+fn row_is_pending(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    target_agent: &str,
+    status: &str,
+    phase: Option<&str>,
+) -> Result<bool, String> {
+    if matches!(status, "queued" | "selected") {
+        return Ok(true);
+    }
+    if status != "delivered" {
+        return Ok(false);
+    }
+    if let Some(phase) = phase {
+        return Ok(matches!(phase, "reserved" | "launching" | "running"));
+    }
+    let member_active: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND agent=?2 AND status IN ('starting','running'))",
+            params![task_id, target_agent],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(member_active)
+}
+
+fn has_pending_descendants(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    root_input_id: i64,
+) -> Result<bool, String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(root_input_id);
+    queue.push_back(root_input_id);
+
+    let mut stmt = connection
+        .prepare(
+            "SELECT i.id, i.target_agent, i.status, a.phase
+             FROM group_task_inputs i
+             LEFT JOIN agent_attempts a ON a.id = i.attempt_id
+             WHERE i.task_id=?1
+               AND i.generation=(SELECT generation FROM group_tasks WHERE id=?1)
+               AND i.status!='cancelled'
+               AND (i.parent_input_id=?2 OR i.resume_input_id=?2)",
+        )
+        .map_err(|e| e.to_string())?;
+
+    while let Some(parent_id) = queue.pop_front() {
+        let children: Vec<(i64, String, String, Option<String>)> = stmt
+            .query_map(params![task_id, parent_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        for (child_id, target_agent, status, phase) in children {
+            if !visited.insert(child_id) {
+                continue;
+            }
+            if row_is_pending(
+                connection,
+                task_id,
+                &target_agent,
+                &status,
+                phase.as_deref(),
+            )? {
+                return Ok(true);
+            }
+            queue.push_back(child_id);
+        }
+    }
+    Ok(false)
 }
 
 fn sibling_is_pending(
@@ -187,23 +350,36 @@ fn sibling_is_pending(
     task_id: &str,
     sibling: &BatchSibling,
 ) -> Result<bool, String> {
-    if matches!(sibling.status.as_str(), "queued" | "selected") {
+    if row_is_pending(
+        connection,
+        task_id,
+        &sibling.target_agent,
+        &sibling.status,
+        sibling.phase.as_deref(),
+    )? {
         return Ok(true);
     }
-    if sibling.status != "delivered" {
-        return Ok(false);
-    }
-    if let Some(phase) = sibling.phase.as_deref() {
-        return Ok(matches!(phase, "reserved" | "launching" | "running"));
-    }
-    let member_active: bool = connection
+    has_pending_descendants(connection, task_id, sibling.input_id)
+}
+
+fn effective_sibling_source_message(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    sibling: &BatchSibling,
+    batch_msg_id: &str,
+) -> Result<String, String> {
+    let resumed: Option<String> = connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND agent=?2 AND status IN ('starting','running'))",
-            params![task_id, sibling.target_agent],
+            "SELECT message_id
+             FROM group_task_inputs
+             WHERE task_id=?1 AND resume_input_id=?2 AND target_agent=?3 AND status='delivered'
+             ORDER BY id DESC LIMIT 1",
+            params![task_id, sibling.input_id, sibling.target_agent],
             |r| r.get(0),
         )
+        .optional()
         .map_err(|e| e.to_string())?;
-    Ok(member_active)
+    Ok(resumed.unwrap_or_else(|| batch_msg_id.to_owned()))
 }
 
 fn sibling_reply_and_tools(
@@ -306,28 +482,24 @@ fn queue_return_receipt_if_ready(
     current: &Task,
     completed_reply: Option<(&str, &str)>,
 ) -> Result<bool, String> {
-    let Some(batch_msg_id) = current.pending_source_message.as_deref() else {
+    let Some(current_input) = load_current_input(connection, current)? else {
         return Ok(false);
     };
-    let current_input: Option<String> = connection
-        .query_row(
-            "SELECT text FROM group_task_inputs WHERE task_id=?1 AND message_id=?2 AND target_agent=?3 LIMIT 1",
-            params![current.id, batch_msg_id, current.current_agent],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let Some((lead, _)) = current_input
-        .as_deref()
-        .map(decode_dispatch_return_to)
+    let logical_input = resolve_logical_input(connection, current_input)?;
+    if logical_input.target_agent != current.current_agent {
+        return Ok(false);
+    }
+    let batch_msg_id = logical_input.message_id.as_str();
+    let Some((lead, _)) = Some(decode_dispatch_return_to(&logical_input.text))
         .filter(|(lead, _)| lead.as_deref().is_some_and(|l| l != current.current_agent))
     else {
         return Ok(false);
     };
     let lead = lead.expect("checked above");
+    let resume_parent_id = logical_input.parent_input_id;
     let mut stmt = connection
         .prepare(
-            "SELECT i.target_agent, i.text, i.status, a.phase, a.error
+            "SELECT i.id, i.target_agent, i.text, i.status, a.phase, a.error
              FROM group_task_inputs i
              LEFT JOIN agent_attempts a ON a.id = i.attempt_id
              WHERE i.task_id=?1
@@ -340,22 +512,24 @@ fn queue_return_receipt_if_ready(
     let siblings: Vec<BatchSibling> = stmt
         .query_map(params![current.id, batch_msg_id, current.current_agent], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|(target_agent, raw_text, _, _, _)| {
+        .filter(|(_, target_agent, raw_text, _, _, _)| {
             target_agent != &lead
                 && decode_dispatch_return_to(raw_text).0.as_deref() == Some(lead.as_str())
         })
-        .map(|(target_agent, _, status, phase, attempt_error)| BatchSibling {
+        .map(|(input_id, target_agent, _, status, phase, attempt_error)| BatchSibling {
+            input_id,
             target_agent,
             status,
             phase,
@@ -389,11 +563,11 @@ fn queue_return_receipt_if_ready(
             limited(text, 16_000),
             tools
         );
-        connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1))",params![current.id,source,lead,model,receipt,current.current_agent]).map_err(|e|e.to_string())?;
+        connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation,resume_input_id) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1),?7)",params![current.id,source,lead,model,receipt,current.current_agent,resume_parent_id]).map_err(|e|e.to_string())?;
         return Ok(true);
     }
 
-    // Fan-in barrier: wait until all sibling dispatches in this batch have finished.
+    // Fan-in barrier: wait until all sibling dispatches (and their sub-dispatches) in this batch have finished.
     for sibling in &siblings {
         if sibling.target_agent == current.current_agent {
             continue;
@@ -436,11 +610,13 @@ fn queue_return_receipt_if_ready(
                 continue;
             }
         }
+        let sibling_source_msg =
+            effective_sibling_source_message(connection, &current.id, sibling, batch_msg_id)?;
         if let Some((msg_id, text, tools)) = sibling_reply_and_tools(
             connection,
             &current.id,
             &current.conversation_id,
-            batch_msg_id,
+            &sibling_source_msg,
             &sibling.target_agent,
         )? {
             completed_count += 1;
@@ -479,7 +655,7 @@ fn queue_return_receipt_if_ready(
         sections.join("\n\n")
     );
     let receipt_message_id = format!("batch-receipt:{batch_msg_id}");
-    connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1))",params![current.id,receipt_message_id,lead,model,receipt,current.current_agent]).map_err(|e|e.to_string())?;
+    connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation,resume_input_id) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1),?7)",params![current.id,receipt_message_id,lead,model,receipt,current.current_agent,resume_parent_id]).map_err(|e|e.to_string())?;
     Ok(true)
 }
 
@@ -517,15 +693,40 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
     if obsolete {
         return Ok(());
     }
-    // A newer user message supersedes handoffs proposed by an older turn.
-    let newer: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM codex_messages WHERE conversation_id=?1 AND role='user' AND sequence>?2)",params![current.conversation_id,current.sequence_start],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if newer {
-        return Ok(());
+    let newer_user_messages: Vec<String> = {
+        let mut stmt = connection
+            .prepare("SELECT text FROM codex_messages WHERE conversation_id=?1 AND role='user' AND sequence>?2 ORDER BY sequence ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![current.conversation_id, current.sequence_start], |r| {
+                r.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let mut superseded_for_current = false;
+    for msg in &newer_user_messages {
+        let recipients = message_recipients_with(store, &current.conversation_id, msg)?;
+        if recipients
+            .iter()
+            .any(|recipient| recipient == &current.current_agent)
+        {
+            superseded_for_current = true;
+            break;
+        }
     }
     let response: Option<(String,String)> = connection.query_row("SELECT item_id,text FROM codex_messages WHERE conversation_id=?1 AND sequence>?2 AND agent=?3 AND role='assistant' ORDER BY sequence DESC LIMIT 1",params![current.conversation_id,current.sequence_start,current.current_agent],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e|e.to_string())?;
     let Some((source, text)) = response else {
         return Err("本轮没有可追溯的回复。".into());
     };
+    if superseded_for_current {
+        // A newer user message targeting this member (or broadcast to the group) supersedes
+        // new handoffs proposed by the older turn, but must still flush any in-flight
+        // return_to_sender receipt so the lead's fan-in barrier does not silently stall.
+        let _ = queue_return_receipt_if_ready(store, &connection, current, Some((&source, &text)))?;
+        return Ok(());
+    }
     let dispatches = parse_dispatches(store, &current.conversation_id, &text)?;
     if !dispatches.is_empty() {
         if dispatch_hop_count(&connection, &current.id)? >= MAX_DISPATCH_HOPS {
@@ -537,6 +738,10 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
             )?;
             return Ok(());
         }
+        let parent_logical_id = load_current_input(&connection, current)?
+            .map(|input| resolve_logical_input(&connection, input))
+            .transpose()?
+            .map(|input| input.id);
         for dispatch in dispatches
             .into_iter()
             .filter(|d| d.to != current.current_agent)
@@ -555,7 +760,8 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
                 &dispatch.instruction,
                 dispatch.mode.as_deref(),
             );
-            connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1))",params![current.id,source,dispatch.to,model,handoff,current.current_agent]).map_err(|e|e.to_string())?;
+            let parent_input_id = dispatch.return_to_sender.then_some(parent_logical_id).flatten();
+            connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation,parent_input_id) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1),?7)",params![current.id,source,dispatch.to,model,handoff,current.current_agent,parent_input_id]).map_err(|e|e.to_string())?;
         }
         return Ok(());
     }
