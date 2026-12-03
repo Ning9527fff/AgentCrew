@@ -3,7 +3,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -137,6 +137,80 @@ fn default_models() -> Vec<Value> {
         json!({"model": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5", "isDefault": false}),
         json!({"model": "claude-opus-4-1", "displayName": "Claude Opus 4.1", "isDefault": false}),
     ]
+}
+
+fn claude_image_media_type(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+struct PreparedPrompt {
+    text: String,
+    stream_json_input: Option<String>,
+    extra_dirs: Vec<PathBuf>,
+}
+
+fn prepare_prompt(store: &Store, text: &str) -> PreparedPrompt {
+    let mut prompt_text = text.to_owned();
+    let mut image_blocks = Vec::new();
+    let mut extra_dirs = Vec::new();
+
+    for attachment_id in crate::attachments::extract_ids(text) {
+        if let Ok((mime, data)) = crate::attachments::read_base64(store, &attachment_id) {
+            if let Some(media_type) = claude_image_media_type(&mime) {
+                image_blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data,
+                    }
+                }));
+                continue;
+            }
+        }
+        if let Ok(file) = crate::attachments::find(store, &attachment_id) {
+            prompt_text.push_str(&format!("\n[附件本地路径: {}]", file.path.display()));
+            if let Some(parent) = file.path.parent() {
+                let parent_buf = parent.to_path_buf();
+                if !extra_dirs.iter().any(|existing| existing == &parent_buf) {
+                    extra_dirs.push(parent_buf);
+                }
+            }
+        }
+    }
+
+    let stream_json_input = if image_blocks.is_empty() {
+        None
+    } else {
+        let mut content = Vec::with_capacity(image_blocks.len() + 1);
+        content.push(json!({
+            "type": "text",
+            "text": prompt_text,
+        }));
+        content.extend(image_blocks);
+        Some(
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": content,
+                }
+            })
+            .to_string(),
+        )
+    };
+
+    PreparedPrompt {
+        text: prompt_text,
+        stream_json_input,
+        extra_dirs,
+    }
 }
 
 fn logical_conversation(connection: &rusqlite::Connection, conversation: &str) -> String {
@@ -437,11 +511,14 @@ impl Runtime {
                 return;
             }
             crate::git::begin_turn_snapshot(&conv_owned, "claude", &workspace);
+            let prepared = prepare_prompt(&store, &text_owned);
             let mut cmd = command(&install.executable);
-            cmd.current_dir(&workspace)
-                .args([
+            cmd.current_dir(&workspace);
+            if prepared.stream_json_input.is_some() {
+                cmd.args([
                     "-p",
-                    &text_owned,
+                    "--input-format",
+                    "stream-json",
                     "--output-format",
                     "stream-json",
                     "--include-partial-messages",
@@ -451,9 +528,27 @@ impl Runtime {
                     "--model",
                     &model_owned,
                 ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stdin(Stdio::piped());
+            } else {
+                cmd.args([
+                    "-p",
+                    &prepared.text,
+                    "--output-format",
+                    "stream-json",
+                    "--include-partial-messages",
+                    "--verbose",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--model",
+                    &model_owned,
+                ])
+                .stdin(Stdio::null());
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            for dir in &prepared.extra_dirs {
+                cmd.arg("--add-dir").arg(dir);
+            }
 
             if let Some(ref sid) = resume_session_id {
                 cmd.args(["--resume", sid]);
@@ -472,6 +567,16 @@ impl Runtime {
                     return;
                 }
             };
+
+            if let Some(payload) = prepared.stream_json_input {
+                if let Some(mut stdin) = child.stdin.take() {
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(payload.as_bytes());
+                        let _ = stdin.write_all(b"\n");
+                        let _ = stdin.flush();
+                    });
+                }
+            }
 
             let pid = child.id();
             if let Ok(mut map) = pids.lock() {
@@ -755,5 +860,53 @@ impl Runtime {
                 kill_pid(pid);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepares_stream_json_payload_for_image_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            path: dir.path().join("ai-gent.sqlite"),
+        };
+        let saved_png = crate::attachments::save(&store, "shot.png", "image/png", "iVBORw0KGgo=").unwrap();
+        let saved_txt = crate::attachments::save(&store, "notes.txt", "text/plain", "aGVsbG8=").unwrap();
+
+        let prompt = format!(
+            "选哪个？\n![shot.png](ai-gent-attachment:{})\n[notes.txt](ai-gent-attachment:{})",
+            saved_png.id, saved_txt.id
+        );
+        let prepared = prepare_prompt(&store, &prompt);
+
+        assert!(prepared.text.contains(&format!("[附件本地路径: {}]", saved_txt.path)));
+        assert_eq!(prepared.extra_dirs.len(), 1);
+        let payload_str = prepared.stream_json_input.expect("expected stream-json payload");
+        let payload: Value = serde_json::from_str(&payload_str).unwrap();
+        assert_eq!(payload["type"], "user");
+        assert_eq!(payload["message"]["role"], "user");
+        let content = payload["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], prepared.text);
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn keeps_plain_text_mode_when_no_image_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            path: dir.path().join("ai-gent.sqlite"),
+        };
+        let prepared = prepare_prompt(&store, "你好，帮我看下代码");
+        assert!(prepared.stream_json_input.is_none());
+        assert!(prepared.extra_dirs.is_empty());
+        assert_eq!(prepared.text, "你好，帮我看下代码");
     }
 }
