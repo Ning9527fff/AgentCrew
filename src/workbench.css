@@ -478,7 +478,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .composer-mention.is-claude { background: #ffedd5; color: #c2410c; box-shadow: 0 0 0 2px #ffedd5; }
 .composer-mention.is-deepseek { background: #ccfbf1; color: #0f766e; box-shadow: 0 0 0 2px #ccfbf1; }
 .composer-skill { background: #f3e8ff; color: #7e22ce; border-radius: 4px; box-shadow: 0 0 0 2px #f3e8ff; font: inherit; padding: 0; margin: 0; border: 0; }
-.composer textarea { position: relative; z-index: 1; display: block; width: 100%; box-sizing: border-box; resize: none; min-height: 65px; max-height: 160px; margin: 0; border: 0; outline: none; background: transparent; color: #0f172a; caret-color: #0f172a; padding: 2px 2px; font: inherit; text-rendering: inherit; font-kerning: inherit; font-variant-ligatures: inherit; letter-spacing: inherit; word-spacing: inherit; white-space: pre-wrap; word-wrap: break-word; overflow-wrap: break-word; }
+.composer textarea { position: relative; z-index: 1; display: block; width: 100%; box-sizing: border-box; resize: none; min-height: 65px; max-height: min(240px, 32vh); overflow-y: hidden; margin: 0; border: 0; outline: none; background: transparent; color: #0f172a; caret-color: #0f172a; padding: 2px 2px; font: inherit; text-rendering: inherit; font-kerning: inherit; font-variant-ligatures: inherit; letter-spacing: inherit; word-spacing: inherit; white-space: pre-wrap; word-wrap: break-word; overflow-wrap: break-word; }
 .composer-editor.has-highlight textarea { color: transparent; }
 .composer-editor.has-highlight textarea::selection { background: rgba(99, 102, 241, 0.22); color: transparent; }
 .composer textarea::placeholder { color: var(--muted); }

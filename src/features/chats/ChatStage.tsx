@@ -335,6 +335,38 @@ export default function ChatStage(p: Props) {
     const frame = requestAnimationFrame(() => input.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [p.isDraft, scopeKey]);
+  const syncComposerHeight = useCallback(() => {
+    const field = input.current;
+    if (!field) return;
+    const computed = window.getComputedStyle(field);
+    const minHeight = parseFloat(computed.minHeight) || 65;
+    const parsedMax = parseFloat(computed.maxHeight);
+    const maxHeight = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 240;
+    field.style.height = "auto";
+    const nextHeight = Math.min(Math.max(field.scrollHeight, minHeight), maxHeight);
+    field.style.height = `${nextHeight}px`;
+    field.style.overflowY = field.scrollHeight > maxHeight + 1 ? "auto" : "hidden";
+    if (highlight.current) {
+      highlight.current.scrollTop = field.scrollTop;
+      highlight.current.scrollLeft = field.scrollLeft;
+    }
+  }, []);
+  useLayoutEffect(() => {
+    syncComposerHeight();
+  }, [text, scopeKey, syncComposerHeight]);
+  useEffect(() => {
+    const field = input.current;
+    if (!field || typeof ResizeObserver === "undefined") return;
+    let lastWidth = field.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (field.clientWidth !== lastWidth) {
+        lastWidth = field.clientWidth;
+        syncComposerHeight();
+      }
+    });
+    observer.observe(field);
+    return () => observer.disconnect();
+  }, [syncComposerHeight]);
   const [mentions, setMentions] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -1284,7 +1316,7 @@ export default function ChatStage(p: Props) {
                 {text.endsWith("\n") ? "\u200b" : null}
               </div>
             )}
-            <textarea id="chat-input" ref={input} value={text} onChange={editText} onPaste={handlePaste} onScroll={event => { if (highlight.current) { highlight.current.scrollTop = event.currentTarget.scrollTop; highlight.current.scrollLeft = event.currentTarget.scrollLeft; } }} onSelect={event => updateCommands(event.currentTarget.value, event.currentTarget.selectionStart, { fromSelect: true })} placeholder={agentUnavailable ? agentUnavailableText : p.session?.archived ? "恢复会话后可继续讨论" : editingQueueId ? "修改排队消息内容，Enter 保存，Esc 取消…" : group ? "在这个会话里继续讨论，输入 / 调用技能，或 @ 指定成员…" : busy ? (canSteer ? "执行中继续输入，Enter 加入排队，或在上方点击 ↵ 纠偏（⌘Enter 直接纠偏）…" : "执行中也可继续输入，发送后自动排队等待…") : "把想法写下来，输入 / 调用技能，支持粘贴或拖拽图片与文件…"} aria-expanded={skillsOpen} aria-controls={skillsOpen ? "skill-suggestions" : undefined} aria-activedescendant={skillsOpen && skillItems.length ? `skill-option-${Math.min(skillIndex, skillItems.length - 1)}` : undefined} disabled={composingBlocked} maxLength={25000} rows={3} onKeyDown={event => {
+            <textarea id="chat-input" ref={input} value={text} onChange={editText} onPaste={handlePaste} onScroll={event => { if (highlight.current) { highlight.current.scrollTop = event.currentTarget.scrollTop; highlight.current.scrollLeft = event.currentTarget.scrollLeft; } }} onSelect={event => updateCommands(event.currentTarget.value, event.currentTarget.selectionStart, { fromSelect: true })} placeholder={agentUnavailable ? agentUnavailableText : p.session?.archived ? "恢复会话后可继续讨论" : editingQueueId ? "修改排队消息内容，Enter 保存，Esc 取消…" : group ? "在这个会话里继续讨论，输入 / 调用技能，或 @ 指定成员…" : busy ? (canSteer ? "执行中继续输入，Enter 加入排队，或在上方点击 ↵ 纠偏（⌘Enter 直接纠偏）…" : "执行中也可继续输入，发送后自动排队等待…") : "把想法写下来，输入 / 调用技能，支持粘贴或拖拽图片与文件…"} aria-expanded={skillsOpen} aria-controls={skillsOpen ? "skill-suggestions" : undefined} aria-activedescendant={skillsOpen && skillItems.length ? `skill-option-${Math.min(skillIndex, skillItems.length - 1)}` : undefined} disabled={composingBlocked} maxLength={25000} rows={1} onKeyDown={event => {
             if (event.nativeEvent.isComposing) return;
             if (event.key === "Backspace" && !skillsOpen && !event.metaKey && !event.ctrlKey && !event.altKey) {
               const field = event.currentTarget;
