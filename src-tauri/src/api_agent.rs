@@ -670,7 +670,7 @@ impl Runtime {
             .map_err(|e| e.to_string())?
             .unwrap_or_else(|| format!("api-thread:{turn_id}"));
 
-        {
+        let logical_cid = {
             let mut connection = store.connect()?;
             let logical_cid = logical_conversation(&connection, conversation);
             let tx = connection
@@ -703,7 +703,8 @@ impl Runtime {
             .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             crate::events::emit_conversation_sync(&logical_cid);
-        }
+            logical_cid
+        };
 
         let history = load_history(store, conversation)?;
         let store_path = store.path.clone();
@@ -721,13 +722,23 @@ impl Runtime {
 
         let handle = tauri::async_runtime::spawn(async move {
             let store = Store { path: store_path };
-            let _ = store.connect().and_then(|c| {
-                c.execute(
-                    "UPDATE api_sessions SET status='running' WHERE conversation_id=?1 AND turn_id=?2 AND status='starting'",
-                    params![conv_owned, turn_owned],
-                )
-                .map_err(|e| e.to_string())
-            });
+            let transitioned = store
+                .connect()
+                .and_then(|c| {
+                    c.execute(
+                        "UPDATE api_sessions SET status='running' WHERE conversation_id=?1 AND turn_id=?2 AND status='starting'",
+                        params![conv_owned, turn_owned],
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap_or(0);
+            if transitioned == 0 {
+                if let Ok(mut map) = cancels_map.lock() {
+                    map.remove(&conv_owned);
+                }
+                return;
+            }
+            crate::events::emit_conversation_sync(&logical_cid);
 
             let result = if cfg.protocol == "anthropic" {
                 run_anthropic_stream(

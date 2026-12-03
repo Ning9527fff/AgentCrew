@@ -846,6 +846,7 @@ impl Runtime {
         let operation_lock = self.operation.clone();
         let db_path = store.path.clone();
         let conversation_owned = conversation.to_owned();
+        let logical_cid = group_conversation.to_owned();
         let workspace_owned = workspace.to_owned();
         let thread_bg = thread.clone();
         let model_owned = model.to_owned();
@@ -911,6 +912,7 @@ impl Runtime {
                         params![thread_bg],
                     )
                     .map_err(|e| e.to_string())?;
+                crate::events::emit_conversation_sync(&logical_cid);
                 client_slots
                     .lock()
                     .unwrap()
@@ -969,6 +971,12 @@ impl Runtime {
         if !slots.get(conversation).is_some_and(|client| {
             client.conversation == conversation && current["thread_id"] == client.thread
         }) {
+            if current["status"].as_str() == Some("starting") {
+                if let Some(thread) = current["thread_id"].as_str() {
+                    set_status(store, thread, "cancelled", None)?;
+                    return Ok(json!({"cancelled": true}));
+                }
+            }
             return Err("当前会话的 DeepSeek 进程已断开，请核对执行记录。".into());
         }
         let client = slots.remove(conversation).ok_or("DeepSeek 进程已断开")?;
