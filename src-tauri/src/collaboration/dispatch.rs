@@ -27,32 +27,55 @@ pub(crate) fn parse_dispatch_blocks(text: &str) -> Vec<RawDispatchRequest> {
 pub(crate) fn parse_dispatch_blocks_detailed(text: &str) -> (Vec<RawDispatchRequest>, Vec<String>) {
     let mut requests = Vec::new();
     let mut errors = Vec::new();
-    let mut lines = text.lines();
     let mut item_index = 0usize;
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        let Some(fence) = trimmed
-            .strip_prefix("```")
-            .or_else(|| trimmed.strip_prefix("~~~"))
-        else {
-            continue;
-        };
-        let fence_char = if trimmed.starts_with("```") {
-            "```"
-        } else {
-            "~~~"
-        };
-        if !fence.trim().eq_ignore_ascii_case("agentcrew-dispatch") {
-            continue;
-        }
-        let mut block = String::new();
-        for inner in lines.by_ref() {
-            if inner.trim().starts_with(fence_char) {
-                break;
+    let mut blocks: Vec<String> = Vec::new();
+    // Active fenced code block state: (fence_byte, fence_width, is_dispatch_block).
+    let mut fence: Option<(u8, usize, bool)> = None;
+    let mut current_block = String::new();
+
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        match fence {
+            None => {
+                if trimmed.starts_with('>') {
+                    continue;
+                }
+                if let Some(marker @ (b'`' | b'~')) = trimmed.as_bytes().first().copied() {
+                    let width = trimmed.bytes().take_while(|&b| b == marker).count();
+                    if width >= 3 {
+                        let info = trimmed[width..].trim();
+                        // Per CommonMark, backtick fence info strings cannot contain backticks.
+                        if marker == b'`' && info.contains('`') {
+                            continue;
+                        }
+                        let is_dispatch = info.eq_ignore_ascii_case("agentcrew-dispatch");
+                        fence = Some((marker, width, is_dispatch));
+                        current_block.clear();
+                    }
+                }
             }
-            block.push_str(inner);
-            block.push('\n');
+            Some((open_marker, open_width, is_dispatch)) => {
+                let is_closing = trimmed.as_bytes().first().copied() == Some(open_marker) && {
+                    let width = trimmed.bytes().take_while(|&b| b == open_marker).count();
+                    width >= open_width && trimmed[width..].trim().is_empty()
+                };
+                if is_closing {
+                    fence = None;
+                    if is_dispatch {
+                        blocks.push(std::mem::take(&mut current_block));
+                    }
+                } else if is_dispatch {
+                    current_block.push_str(raw);
+                    current_block.push('\n');
+                }
+            }
         }
+    }
+    if matches!(fence, Some((_, _, true))) && !current_block.trim().is_empty() {
+        blocks.push(current_block);
+    }
+
+    for block in blocks {
         let trimmed = block.trim();
         if trimmed.is_empty() {
             continue;

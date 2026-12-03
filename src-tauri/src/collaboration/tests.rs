@@ -1728,3 +1728,61 @@ fn batch_dispatch_is_atomic_on_json_error_missing_model_and_succeeds_when_all_va
         assert_eq!(enqueued, 3, "all 3 valid dispatches should be enqueued atomically");
     }
 }
+
+#[test]
+fn parse_dispatch_blocks_ignores_nested_fences_and_blockquotes() {
+    // 1. Nested inside a 4-backtick example fence -> ignored.
+    let nested_example = concat!(
+        "示例格式如下：\n",
+        "````markdown\n",
+        "```agentcrew-dispatch\n",
+        "{\"to\":\"deepseek\",\"instruction\":\"示例代码不要执行\",\"mode\":\"read_only\"}\n",
+        "```\n",
+        "````\n",
+    );
+    let (nested_reqs, nested_errs) = dispatch::parse_dispatch_blocks_detailed(nested_example);
+    assert!(nested_reqs.is_empty() && nested_errs.is_empty());
+
+    // 2. Inside a '>' blockquote -> ignored.
+    let quoted = concat!(
+        "> ```agentcrew-dispatch\n",
+        "> {\"to\":\"deepseek\",\"instruction\":\"引用块不要执行\",\"mode\":\"read_only\"}\n",
+        "> ```\n",
+    );
+    let (quoted_reqs, quoted_errs) = dispatch::parse_dispatch_blocks_detailed(quoted);
+    assert!(quoted_reqs.is_empty() && quoted_errs.is_empty());
+
+    // 3. Normal top-level dispatch block -> parsed normally.
+    let top_level = concat!(
+        "```agentcrew-dispatch\n",
+        "{\"to\":\"codex\",\"instruction\":\"执行顶层任务\",\"mode\":\"write\",\"return_to_sender\":true}\n",
+        "```\n",
+    );
+    let (top_reqs, top_errs) = dispatch::parse_dispatch_blocks_detailed(top_level);
+    assert!(top_errs.is_empty());
+    assert_eq!(top_reqs.len(), 1);
+    assert_eq!(top_reqs[0].to, "codex");
+    assert_eq!(top_reqs[0].instruction, "执行顶层任务");
+
+    // 4. Example first, real dispatch second -> only the real dispatch is parsed.
+    let mixed = concat!(
+        "先展示协议示例：\n",
+        "````markdown\n",
+        "```agentcrew-dispatch\n",
+        "{\"to\":\"deepseek\",\"instruction\":\"假示例\",\"mode\":\"read_only\"}\n",
+        "```\n",
+        "````\n",
+        "> ```agentcrew-dispatch\n",
+        "> {\"to\":\"claude\",\"instruction\":\"假引用\",\"mode\":\"read_only\"}\n",
+        "> ```\n",
+        "下面是正式派发：\n",
+        "```agentcrew-dispatch\n",
+        "{\"to\":\"gemini\",\"instruction\":\"真正的派发任务\",\"mode\":\"read_only\",\"return_to_sender\":true}\n",
+        "```\n",
+    );
+    let (mixed_reqs, mixed_errs) = dispatch::parse_dispatch_blocks_detailed(mixed);
+    assert!(mixed_errs.is_empty());
+    assert_eq!(mixed_reqs.len(), 1);
+    assert_eq!(mixed_reqs[0].to, "gemini");
+    assert_eq!(mixed_reqs[0].instruction, "真正的派发任务");
+}
