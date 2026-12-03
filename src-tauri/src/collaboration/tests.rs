@@ -617,3 +617,169 @@ fn concurrent_write_tasks_in_same_workspace_serialize_while_readonly_stays_paral
     assert_eq!(parsed[0].mode.as_deref(), Some("read_only"));
     assert_eq!(parsed[1].mode.as_deref(), Some("write"));
 }
+
+#[test]
+fn parse_dispatch_blocks_supports_multiple_ndjson_objects_in_single_block() {
+    let ndjson = concat!(
+        "开场说明\n",
+        "```agentcrew-dispatch\n",
+        "{\"to\":\"codex\",\"instruction\":\"正方立论\",\"return_to_sender\":true}\n",
+        "{\"to\":\"gemini\",\"instruction\":\"反方立论\",\"return_to_sender\":true}\n",
+        "```\n",
+    );
+    let parsed = dispatch::parse_dispatch_blocks(ndjson);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].to, "codex");
+    assert_eq!(parsed[0].instruction, "正方立论");
+    assert!(parsed[0].return_to_sender);
+    assert_eq!(parsed[1].to, "gemini");
+    assert_eq!(parsed[1].instruction, "反方立论");
+    assert!(parsed[1].return_to_sender);
+}
+
+fn three_member_fixture() -> (tempfile::TempDir, Store, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "INSERT OR IGNORE INTO agents(id,display_name,provider_kind,runtime_kind,registration_state,availability,enabled,source,runtime_version,executable_path,capabilities,error)
+             VALUES('gemini','Gemini','gemini','acp','active','available',1,'auto','','','','');
+             UPDATE agents SET enabled=1,registration_state='active' WHERE id='gemini';",
+        )
+        .unwrap();
+    let group = store
+        .create_group_in(
+            "debate",
+            vec!["codex".into(), "deepseek".into(), "gemini".into()],
+            None,
+            &dir.path().join("groups"),
+        )
+        .unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO group_tasks(id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,pending_prompt) VALUES('task',?1,'debate','running','deepseek','model','model','')",
+            [&group.id],
+        )
+        .unwrap();
+    for agent in ["codex", "deepseek", "gemini"] {
+        store
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO group_task_members(task_id,agent,model) VALUES('task',?1,'model')",
+                [agent],
+            )
+            .unwrap();
+    }
+    (dir, store, group.id)
+}
+
+#[test]
+fn parallel_dispatch_waits_for_all_siblings_before_returning_merged_receipt() {
+    let (_dir, store, group) = three_member_fixture();
+    enqueue(&store, "deepseek", "req-debate");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 主持辩论'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek"]);
+
+    // DeepSeek dispatches to Codex and Gemini simultaneously using NDJSON in a single block.
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        concat!(
+            "第1轮开始。\n",
+            "```agentcrew-dispatch\n",
+            "{\"to\":\"codex\",\"instruction\":\"正方请立论，不要修改文件\",\"return_to_sender\":true,\"mode\":\"read_only\"}\n",
+            "{\"to\":\"gemini\",\"instruction\":\"反方请立论，不要修改文件\",\"return_to_sender\":true,\"mode\":\"read_only\"}\n",
+            "```",
+        ),
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek", "gemini", "codex"]);
+
+    // Codex finishes while Gemini is still running: DeepSeek MUST NOT wake up early.
+    providers.finish(&store, &group, "codex", "正方立论：1+1=2 是公理定义。");
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek", "gemini", "codex"]);
+    assert_eq!(member_task(&store, "task", "deepseek").unwrap().status, "completed");
+
+    // Once Gemini also finishes, DeepSeek wakes up ONCE with a merged receipt containing both replies.
+    providers.finish(&store, &group, "gemini", "反方立论：协同效应下 1+1=3。");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex", "deepseek"]
+    );
+    let lead_review = member_task(&store, "task", "deepseek").unwrap();
+    assert!(
+        lead_review.pending_prompt.contains("正方立论：1+1=2 是公理定义。"),
+        "merged receipt missing codex reply: {}",
+        lead_review.pending_prompt
+    );
+    assert!(
+        lead_review.pending_prompt.contains("反方立论：协同效应下 1+1=3。"),
+        "merged receipt missing gemini reply: {}",
+        lead_review.pending_prompt
+    );
+
+    providers.finish(&store, &group, "deepseek", "第1轮点评完毕，辩论结束。");
+    assert!(!providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "idle");
+}
+
+#[test]
+fn parallel_dispatch_flushes_merged_receipt_when_remaining_sibling_fails() {
+    let (_dir, store, group) = three_member_fixture();
+    enqueue(&store, "deepseek", "req-debate-fail");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 主持辩论'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        concat!(
+            "```agentcrew-dispatch\n",
+            "[{\"to\":\"codex\",\"instruction\":\"正方请立论\",\"return_to_sender\":true,\"mode\":\"read_only\"},",
+            "{\"to\":\"gemini\",\"instruction\":\"反方请立论\",\"return_to_sender\":true,\"mode\":\"read_only\"}]\n",
+            "```",
+        ),
+    );
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+
+    // Codex finishes first and waits for Gemini.
+    providers.finish(&store, &group, "codex", "正方已提交观点。");
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek", "gemini", "codex"]);
+
+    // Gemini fails instead of completing: DeepSeek should still be unblocked with Codex's reply + Gemini failure note.
+    providers.sessions.borrow_mut().get_mut("gemini").unwrap()["status"] = json!("failed");
+    assert!(providers.tick(&store));
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["deepseek", "gemini", "codex", "deepseek"]
+    );
+    let lead_review = member_task(&store, "task", "deepseek").unwrap();
+    assert!(lead_review.pending_prompt.contains("正方已提交观点。"));
+    assert!(lead_review.pending_prompt.contains("gemini（未完成）"));
+}
