@@ -162,6 +162,277 @@ function buildSimpleDiff(oldText: string, newText: string): string {
   return out.join("\n");
 }
 
+function parseClaudeTool(
+  message: Message,
+  rec: Record<string, unknown>,
+  turnActive: boolean,
+  isLast: boolean,
+): WorkLogItem {
+  const tool = String(rec.tool ?? "").trim();
+  const input =
+    rec.input && typeof rec.input === "object" && !Array.isArray(rec.input)
+      ? (rec.input as Record<string, unknown>)
+      : {};
+  const status: WorkLogStatus =
+    rec.is_error === true
+      ? "failed"
+      : rec.is_error === false
+        ? "succeeded"
+        : turnActive && isLast
+          ? "running"
+          : "succeeded";
+
+  const resultStr = typeof rec.result === "string" && rec.result.length > 0 ? rec.result : "";
+  const body = resultStr
+    ? `输入：\n${JSON.stringify(input, null, 2)}\n\n输出：\n${resultStr}`
+    : `输入：\n${JSON.stringify(input, null, 2)}`;
+
+  if (tool === "Bash") {
+    const rawCmd = String(input.command ?? "");
+    const firstLine = rawCmd.split("\n").map(l => l.trim()).find(Boolean) ?? "";
+    const desc = String(input.description ?? "").trim();
+    return {
+      id: message.id,
+      kind: "command",
+      title: firstLine || "Bash",
+      subtitle: desc || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "Read") {
+    const filePath = String(input.file_path ?? "").trim();
+    const offsetRaw = input.offset !== undefined && input.offset !== null ? String(input.offset).trim() : "";
+    return {
+      id: message.id,
+      kind: "file_read",
+      action: "读取",
+      title: shortenPath(filePath) || "Read",
+      subtitle: offsetRaw ? `L${offsetRaw}` : undefined,
+      fullPath: filePath || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "Edit") {
+    const filePath = String(input.file_path ?? "").trim();
+    const displayPath = shortenPath(filePath) || "Edit";
+    const diff = buildSimpleDiff(String(input.old_string ?? ""), String(input.new_string ?? ""));
+    const { additions, deletions } = countDiff(diff);
+    return {
+      id: message.id,
+      kind: "file_change",
+      action: "修改",
+      title: displayPath,
+      fullPath: filePath || undefined,
+      status,
+      additions: additions || undefined,
+      deletions: deletions || undefined,
+      diffs: [{ path: displayPath, kind: "update", diff, additions, deletions }],
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "MultiEdit") {
+    const filePath = String(input.file_path ?? "").trim();
+    const displayPath = shortenPath(filePath) || "MultiEdit";
+    const edits = Array.isArray(input.edits) ? input.edits : [];
+    const diff = edits
+      .filter((e): e is Record<string, unknown> => !!e && typeof e === "object")
+      .map(e => buildSimpleDiff(String(e.old_string ?? ""), String(e.new_string ?? "")))
+      .filter(Boolean)
+      .join("\n");
+    const { additions, deletions } = countDiff(diff);
+    return {
+      id: message.id,
+      kind: "file_change",
+      action: "修改",
+      title: displayPath,
+      fullPath: filePath || undefined,
+      status,
+      additions: additions || undefined,
+      deletions: deletions || undefined,
+      diffs: [{ path: displayPath, kind: "update", diff, additions, deletions }],
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "Write") {
+    const filePath = String(input.file_path ?? "").trim();
+    const displayPath = shortenPath(filePath) || "Write";
+    const diff = buildSimpleDiff("", String(input.content ?? ""));
+    const { additions, deletions } = countDiff(diff);
+    return {
+      id: message.id,
+      kind: "file_change",
+      action: "新建",
+      title: displayPath,
+      fullPath: filePath || undefined,
+      status,
+      additions: additions || undefined,
+      deletions: deletions || undefined,
+      diffs: [{ path: displayPath, kind: "create", diff, additions, deletions }],
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "NotebookEdit") {
+    const notebookPath = String(input.notebook_path ?? "").trim();
+    return {
+      id: message.id,
+      kind: "file_change",
+      action: "修改",
+      title: shortenPath(notebookPath) || "NotebookEdit",
+      fullPath: notebookPath || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "Grep") {
+    const pattern = String(input.pattern ?? "").trim();
+    const path = String(input.path ?? "").trim();
+    const glob = String(input.glob ?? "").trim();
+    return {
+      id: message.id,
+      kind: "search",
+      action: "搜索",
+      title: pattern || "Grep",
+      subtitle: (path ? shortenPath(path) : "") || glob || undefined,
+      fullPath: path || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "Glob") {
+    const pattern = String(input.pattern ?? "").trim();
+    const path = String(input.path ?? "").trim();
+    return {
+      id: message.id,
+      kind: "search",
+      action: "搜索",
+      title: pattern || "Glob",
+      subtitle: path ? shortenPath(path) : undefined,
+      fullPath: path || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "LS") {
+    const path = String(input.path ?? "").trim();
+    return {
+      id: message.id,
+      kind: "search",
+      action: "搜索",
+      title: shortenPath(path) || "LS",
+      fullPath: path || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "WebSearch") {
+    const query = String(input.query ?? "").trim();
+    return {
+      id: message.id,
+      kind: "search",
+      action: "搜索",
+      title: query || "WebSearch",
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "WebFetch") {
+    const url = String(input.url ?? "").trim();
+    return {
+      id: message.id,
+      kind: "tool",
+      title: "抓取网页",
+      subtitle: url || undefined,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "TodoWrite") {
+    const rawTodos = Array.isArray(input.todos) ? input.todos : [];
+    const plan: PlanEntry[] = rawTodos
+      .filter((t): t is Record<string, unknown> => !!t && typeof t === "object")
+      .map(t => ({
+        content: String(t.content ?? ""),
+        status: String(t.status ?? "pending"),
+      }))
+      .filter(t => t.content);
+    const doneCount = plan.filter(p => p.status === "completed").length;
+    return {
+      id: message.id,
+      kind: "plan",
+      title: "执行计划",
+      subtitle: plan.length ? `${doneCount}/${plan.length} 已完成` : undefined,
+      status:
+        rec.is_error === true
+          ? "failed"
+          : plan.length > 0 && doneCount === plan.length
+            ? "succeeded"
+            : "neutral",
+      plan,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool === "Task" || tool === "Agent") {
+    const desc = String(input.description ?? "").trim();
+    const subagent = String(input.subagent_type ?? "").trim();
+    return {
+      id: message.id,
+      kind: "tool",
+      title: `子任务：${desc || subagent || ""}`,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  if (tool.startsWith("mcp__")) {
+    const displayName = tool.slice("mcp__".length).replace(/__/g, " · ");
+    return {
+      id: message.id,
+      kind: "tool",
+      title: displayName || tool,
+      status,
+      body,
+      createdAt: message.created_at,
+    };
+  }
+
+  return {
+    id: message.id,
+    kind: "tool",
+    title: tool || "工具调用",
+    subtitle: firstLinePreview(JSON.stringify(input), 88) || undefined,
+    status,
+    body,
+    createdAt: message.created_at,
+  };
+}
+
 function parseGeminiUpdate(message: Message, parsed: Record<string, unknown>): WorkLogItem {
   const updateType = String(parsed.sessionUpdate ?? "");
   if (updateType === "plan") {
@@ -580,11 +851,15 @@ function extractAssignmentDisplay(text: string): { summary: string; rawBody?: st
     };
   }
 
-  // 6. Gemini ACP JSON tool/plan update
+  // 6. Claude tool_use / Gemini ACP JSON tool/plan update
   if (text.startsWith("{")) {
     const parsed = safeJson(text);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parseGeminiUpdate(message, parsed as Record<string, unknown>);
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.tool === "string" && "input" in rec && rec.sessionUpdate === undefined) {
+        return parseClaudeTool(message, rec, turnActive, isLast);
+      }
+      return parseGeminiUpdate(message, rec);
     }
   }
 

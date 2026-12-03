@@ -298,6 +298,29 @@ fn set_status(
     Ok(())
 }
 
+fn extract_tool_result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter(|b| b["type"].as_str() == Some("text"))
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}\n…（已截断）")
+    } else {
+        prefix
+    }
+}
+
 fn save_message(
     store: &Store,
     conversation: &str,
@@ -610,6 +633,8 @@ impl Runtime {
             let mut any_emitted_text = false;
             let mut saw_tool_in_msg = false;
             let mut had_error: Option<String> = None;
+            let mut tool_payloads: std::collections::HashMap<String, Value> =
+                std::collections::HashMap::new();
 
             if let Some(stdout) = child.stdout.take() {
                 let reader = BufReader::new(stdout);
@@ -733,11 +758,13 @@ impl Runtime {
                                                 .unwrap_or("tool");
                                             let name = block["name"].as_str().unwrap_or("tool");
                                             let input = &block["input"];
-                                            let payload = json!({
+                                            let payload_value = json!({
                                                 "tool": name,
                                                 "input": input
-                                            })
-                                            .to_string();
+                                            });
+                                            tool_payloads
+                                                .insert(tool_id.to_owned(), payload_value.clone());
+                                            let payload = payload_value.to_string();
                                             let tid = format!("claude:tool:{turn_owned}:{tool_id}");
                                             let _ = save_message(
                                                 &store,
@@ -750,6 +777,49 @@ impl Runtime {
                                         }
                                         _ => {}
                                     }
+                                }
+                            }
+                        }
+                        "user" => {
+                            if let Some(blocks) = val["message"]["content"].as_array() {
+                                for block in blocks {
+                                    if block["type"].as_str() != Some("tool_result") {
+                                        continue;
+                                    }
+                                    let Some(id) = block["tool_use_id"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(mut payload) = tool_payloads.remove(id) else {
+                                        continue;
+                                    };
+                                    let result_text = truncate_chars(
+                                        &extract_tool_result_text(&block["content"]),
+                                        4_000,
+                                    );
+                                    let is_error =
+                                        block["is_error"].as_bool().unwrap_or(false);
+                                    if let Some(obj) = payload.as_object_mut() {
+                                        obj.insert(
+                                            "result".to_owned(),
+                                            Value::String(result_text),
+                                        );
+                                        obj.insert(
+                                            "is_error".to_owned(),
+                                            Value::Bool(is_error),
+                                        );
+                                    }
+                                    let tid = format!("claude:tool:{turn_owned}:{id}");
+                                    let _ = save_message(
+                                        &store,
+                                        &conv_owned,
+                                        &tid,
+                                        "tool",
+                                        &payload.to_string(),
+                                        false,
+                                    );
                                 }
                             }
                         }
@@ -908,5 +978,31 @@ mod tests {
         assert!(prepared.stream_json_input.is_none());
         assert!(prepared.extra_dirs.is_empty());
         assert_eq!(prepared.text, "你好，帮我看下代码");
+    }
+
+    #[test]
+    fn extracts_and_truncates_tool_result_text_on_char_boundaries() {
+        assert_eq!(
+            extract_tool_result_text(&json!("命令执行成功")),
+            "命令执行成功"
+        );
+        assert_eq!(
+            extract_tool_result_text(&json!([
+                {"type": "text", "text": "第一行"},
+                {"type": "image", "source": {}},
+                {"type": "text", "text": "第二行"}
+            ])),
+            "第一行\n第二行"
+        );
+        assert_eq!(extract_tool_result_text(&json!(null)), "");
+
+        let long_zh = "汉".repeat(4_005);
+        let truncated = truncate_chars(&long_zh, 4_000);
+        assert!(truncated.ends_with("\n…（已截断）"));
+        assert_eq!(
+            truncated.strip_suffix("\n…（已截断）").unwrap().chars().count(),
+            4_000
+        );
+        assert_eq!(truncate_chars("短输出", 4_000), "短输出");
     }
 }
