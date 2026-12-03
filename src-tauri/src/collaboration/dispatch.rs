@@ -21,8 +21,14 @@ pub(crate) struct DispatchRequest {
 }
 
 pub(crate) fn parse_dispatch_blocks(text: &str) -> Vec<RawDispatchRequest> {
+    parse_dispatch_blocks_detailed(text).0
+}
+
+pub(crate) fn parse_dispatch_blocks_detailed(text: &str) -> (Vec<RawDispatchRequest>, Vec<String>) {
     let mut requests = Vec::new();
+    let mut errors = Vec::new();
     let mut lines = text.lines();
+    let mut item_index = 0usize;
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
         let Some(fence) = trimmed
@@ -51,19 +57,55 @@ pub(crate) fn parse_dispatch_blocks(text: &str) -> Vec<RawDispatchRequest> {
         if trimmed.is_empty() {
             continue;
         }
-        let mut items = Vec::new();
+        let mut items: Vec<Result<Value, String>> = Vec::new();
+        let mut stream_failed = false;
+        let mut parsed_from_stream = Vec::new();
         for parsed in serde_json::Deserializer::from_str(trimmed).into_iter::<Value>() {
-            let Ok(value) = parsed else {
-                break;
-            };
-            match value {
-                Value::Array(arr) => items.extend(arr),
-                Value::Object(_) => items.push(value),
-                _ => {}
+            match parsed {
+                Ok(Value::Array(arr)) => parsed_from_stream.extend(arr.into_iter().map(Ok)),
+                Ok(v @ Value::Object(_)) => parsed_from_stream.push(Ok(v)),
+                Ok(_) => parsed_from_stream.push(Err("派发项必须是 JSON 对象".to_owned())),
+                Err(err) => {
+                    stream_failed = true;
+                    parsed_from_stream.push(Err(format!("JSON 格式错误：{err}")));
+                    break;
+                }
             }
         }
-        for item in &items {
-            let Some(raw_to) = item.get("to").and_then(Value::as_str) else {
+        if stream_failed && !trimmed.starts_with('[') && trimmed.lines().count() > 1 {
+            // NDJSON fallback: inspect each non-empty line independently so a malformed
+            // line reports its position without silently truncating subsequent entries.
+            for raw_line in trimmed.lines() {
+                let candidate = raw_line.trim();
+                if candidate.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(candidate) {
+                    Ok(Value::Array(arr)) => items.extend(arr.into_iter().map(Ok)),
+                    Ok(v @ Value::Object(_)) => items.push(Ok(v)),
+                    Ok(_) => items.push(Err("派发项必须是 JSON 对象".to_owned())),
+                    Err(err) => items.push(Err(format!("JSON 格式错误：{err}"))),
+                }
+            }
+        } else {
+            items = parsed_from_stream;
+        }
+        for entry in items {
+            item_index += 1;
+            let item = match entry {
+                Ok(v) => v,
+                Err(reason) => {
+                    errors.push(format!("第 {item_index} 条{reason}"));
+                    continue;
+                }
+            };
+            let Some(raw_to) = item
+                .get("to")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                errors.push(format!("第 {item_index} 条缺少 to"));
                 continue;
             };
             let Some(instruction) = item
@@ -72,6 +114,7 @@ pub(crate) fn parse_dispatch_blocks(text: &str) -> Vec<RawDispatchRequest> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
+                errors.push(format!("第 {item_index} 条缺少 instruction"));
                 continue;
             };
             let return_to_sender = item
@@ -91,7 +134,7 @@ pub(crate) fn parse_dispatch_blocks(text: &str) -> Vec<RawDispatchRequest> {
             });
         }
     }
-    requests
+    (requests, errors)
 }
 
 fn encode_dispatch_input(
@@ -149,10 +192,12 @@ fn parse_dispatches(
     store: &Store,
     group: &str,
     text: &str,
-) -> Result<Vec<DispatchRequest>, String> {
+) -> Result<(Vec<DispatchRequest>, Vec<String>), String> {
+    let (raw_requests, mut errors) = parse_dispatch_blocks_detailed(text);
     let mut requests = Vec::new();
-    for raw in parse_dispatch_blocks(text) {
+    for raw in raw_requests {
         let Some(to) = resolve_dispatch_target(store, group, &raw.to)? else {
+            errors.push(format!("目标 {} 不是本群成员", raw.to));
             continue;
         };
         requests.push(DispatchRequest {
@@ -162,7 +207,7 @@ fn parse_dispatches(
             mode: raw.mode,
         });
     }
-    Ok(requests)
+    Ok((requests, errors))
 }
 
 fn dispatch_hop_count(connection: &rusqlite::Connection, task_id: &str) -> Result<u32, String> {
@@ -700,7 +745,7 @@ pub(super) fn flush_batch_receipt_after_failure(store: &Store, current: &Task) -
 }
 
 pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String> {
-    let connection = store.connect()?;
+    let mut connection = store.connect()?;
     if !matches!(
         task(store, &current.id)?.status.as_str(),
         "running" | "paused"
@@ -745,30 +790,34 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
         let _ = queue_return_receipt_if_ready(store, &connection, current, Some((&source, &text)))?;
         return Ok(());
     }
-    let dispatches = parse_dispatches(store, &current.conversation_id, &text)?;
-    if !dispatches.is_empty() {
-        if dispatch_hop_count(&connection, &current.id)? >= MAX_DISPATCH_HOPS {
-            change(
-                store,
-                &task(store, &current.id)?,
-                "paused",
-                &format!("自动派发接力已达 {MAX_DISPATCH_HOPS} 步上限，已暂停自动派发。请核对进展后继续。"),
-            )?;
-            return Ok(());
-        }
+    let (dispatches, mut dispatch_errors) =
+        parse_dispatches(store, &current.conversation_id, &text)?;
+    if !dispatches.is_empty() || !dispatch_errors.is_empty() {
         let parent_logical_id = load_current_input(&connection, current)?
             .map(|input| resolve_logical_input(&connection, input))
             .transpose()?
             .map(|input| input.id);
+        // Phase 1: validate all targets and models before opening a write transaction.
+        let mut prepared = Vec::new();
         for dispatch in dispatches
             .into_iter()
             .filter(|d| d.to != current.current_agent)
         {
-            store.validate_group_target(&current.conversation_id, &dispatch.to)?;
-            let model = model_for(store, &current.id, &dispatch.to)?;
-            if model.is_empty() {
-                return Err(format!("{} 尚未选择模型，未派发交接。", dispatch.to));
+            if let Err(err) = store.validate_group_target(&current.conversation_id, &dispatch.to) {
+                dispatch_errors.push(err);
+                continue;
             }
+            let model = match model_for(store, &current.id, &dispatch.to) {
+                Ok(model) if !model.is_empty() => model,
+                Ok(_) => {
+                    dispatch_errors.push(format!("{} 尚未选择模型，未派发交接。", dispatch.to));
+                    continue;
+                }
+                Err(err) => {
+                    dispatch_errors.push(err);
+                    continue;
+                }
+            };
             let handoff = encode_dispatch_input(
                 dispatch
                     .return_to_sender
@@ -778,9 +827,47 @@ pub(super) fn queue_handoff(store: &Store, current: &Task) -> Result<(), String>
                 &dispatch.instruction,
                 dispatch.mode.as_deref(),
             );
-            let parent_input_id = dispatch.return_to_sender.then_some(parent_logical_id).flatten();
-            connection.execute("INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation,parent_input_id) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1),?7)",params![current.id,source,dispatch.to,model,handoff,current.current_agent,parent_input_id]).map_err(|e|e.to_string())?;
+            let parent_input_id = dispatch
+                .return_to_sender
+                .then_some(parent_logical_id)
+                .flatten();
+            prepared.push((dispatch.to, model, handoff, parent_input_id));
         }
+
+        // Phase 2: reject the whole batch on any error, or insert all atomically in one transaction.
+        if !dispatch_errors.is_empty() {
+            note(
+                &connection,
+                &current.conversation_id,
+                &format!(
+                    "{} 的批量派发存在错误，整批未入队：\n- {}",
+                    current.current_agent,
+                    dispatch_errors.join("\n- ")
+                ),
+            )?;
+            return Ok(());
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        if dispatch_hop_count(&connection, &current.id)? >= MAX_DISPATCH_HOPS {
+            change(
+                store,
+                &task(store, &current.id)?,
+                "paused",
+                &format!("自动派发接力已达 {MAX_DISPATCH_HOPS} 步上限，已暂停自动派发。请核对进展后继续。"),
+            )?;
+            return Ok(());
+        }
+        let tx = connection.transaction().map_err(|e| e.to_string())?;
+        for (to, model, handoff, parent_input_id) in prepared {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,generation,parent_input_id) VALUES(?1,?2,?3,?4,?5,?6,(SELECT generation FROM group_tasks WHERE id=?1),?7)",
+                params![current.id, source, to, model, handoff, current.current_agent, parent_input_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         return Ok(());
     }
     if queue_return_receipt_if_ready(store, &connection, current, Some((&source, &text)))? {

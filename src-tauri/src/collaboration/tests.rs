@@ -1615,3 +1615,116 @@ fn parallel_batch_receipt_reports_partial_and_total_failures_clearly() {
         assert_eq!(receipt_count, 1, "all-failed batch should enqueue exactly one receipt");
     }
 }
+
+#[test]
+fn batch_dispatch_is_atomic_on_json_error_missing_model_and_succeeds_when_all_valid() {
+    // Case 1: 3 dispatches where item #2 has malformed JSON -> 0 enqueued + system error note.
+    {
+        let (_dir, store, group) = four_member_fixture();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'ds-bad-json','assistant',?2,'deepseek')",
+            params![
+                group,
+                concat!(
+                    "```agentcrew-dispatch\n",
+                    "{\"to\":\"codex\",\"instruction\":\"检查A\",\"mode\":\"read_only\",\"return_to_sender\":true}\n",
+                    "{\"to\":\"gemini\",\"instruction\": broken}\n",
+                    "{\"to\":\"claude\",\"instruction\":\"检查C\",\"mode\":\"read_only\",\"return_to_sender\":true}\n",
+                    "```",
+                )
+            ],
+        )
+        .unwrap();
+        let current = member_task(&store, "task", "deepseek").unwrap();
+        dispatch::queue_handoff(&store, &current).unwrap();
+
+        let enqueued: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent='deepseek'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(enqueued, 0, "malformed JSON in batch must reject entire batch");
+
+        let note_text: String = conn
+            .query_row(
+                "SELECT text FROM codex_messages WHERE conversation_id=?1 AND role='system' ORDER BY sequence DESC LIMIT 1",
+                [&group],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            note_text.contains("第 2 条") && note_text.contains("JSON 格式错误"),
+            "expected system error note mentioning item #2 JSON error, got: {note_text}"
+        );
+    }
+
+    // Case 2: One target has no selected model -> 0 enqueued + system error note.
+    {
+        let (_dir, store, group) = four_member_fixture();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE group_task_members SET model='' WHERE task_id='task' AND agent='claude'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'ds-missing-model','assistant',?2,'deepseek')",
+            params![
+                group,
+                concat!(
+                    "```agentcrew-dispatch\n",
+                    "[{\"to\":\"codex\",\"instruction\":\"检查A\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                    "{\"to\":\"gemini\",\"instruction\":\"检查B\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                    "{\"to\":\"claude\",\"instruction\":\"检查C\",\"mode\":\"read_only\",\"return_to_sender\":true}]\n",
+                    "```",
+                )
+            ],
+        )
+        .unwrap();
+        let current = member_task(&store, "task", "deepseek").unwrap();
+        dispatch::queue_handoff(&store, &current).unwrap();
+
+        let enqueued: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent='deepseek'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(enqueued, 0, "missing model on one target must reject entire batch");
+    }
+
+    // Case 3: All 3 valid -> all 3 enqueued.
+    {
+        let (_dir, store, group) = four_member_fixture();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'ds-all-valid','assistant',?2,'deepseek')",
+            params![
+                group,
+                concat!(
+                    "```agentcrew-dispatch\n",
+                    "[{\"to\":\"codex\",\"instruction\":\"检查A\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                    "{\"to\":\"gemini\",\"instruction\":\"检查B\",\"mode\":\"read_only\",\"return_to_sender\":true},",
+                    "{\"to\":\"claude\",\"instruction\":\"检查C\",\"mode\":\"read_only\",\"return_to_sender\":true}]\n",
+                    "```",
+                )
+            ],
+        )
+        .unwrap();
+        let current = member_task(&store, "task", "deepseek").unwrap();
+        dispatch::queue_handoff(&store, &current).unwrap();
+
+        let enqueued: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent='deepseek'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(enqueued, 3, "all 3 valid dispatches should be enqueued atomically");
+    }
+}
