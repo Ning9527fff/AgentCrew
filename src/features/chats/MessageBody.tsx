@@ -203,22 +203,71 @@ interface DispatchItem {
   return_to_sender?: boolean;
 }
 
+function collectDispatchItems(parsed: unknown): DispatchItem[] {
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  return list.filter(
+    (item): item is DispatchItem =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as DispatchItem).to === "string" &&
+      typeof (item as DispatchItem).instruction === "string" &&
+      (item as DispatchItem).instruction.trim().length > 0,
+  );
+}
+
 function parseDispatchItems(raw: string): DispatchItem[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
   try {
-    const parsed = JSON.parse(raw.trim()) as unknown;
-    const list = Array.isArray(parsed) ? parsed : [parsed];
-    const items = list.filter(
-      (item): item is DispatchItem =>
-        Boolean(item) &&
-        typeof item === "object" &&
-        typeof (item as DispatchItem).to === "string" &&
-        typeof (item as DispatchItem).instruction === "string" &&
-        (item as DispatchItem).instruction.trim().length > 0,
-    );
-    return items.length > 0 ? items : null;
+    const items = collectDispatchItems(JSON.parse(trimmed));
+    if (items.length > 0) return items;
   } catch {
-    return null;
+    // Fall through to multi-object / NDJSON parsing below.
   }
+  const items: DispatchItem[] = [];
+  let index = 0;
+  while (index < trimmed.length) {
+    while (index < trimmed.length && /\s/.test(trimmed[index])) index++;
+    if (index >= trimmed.length) break;
+    const startChar = trimmed[index];
+    if (startChar !== "{" && startChar !== "[") return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = index; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === "\"") {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{" || ch === "[") {
+        depth++;
+      } else if (ch === "}" || ch === "]") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end === -1) return null;
+    try {
+      items.push(...collectDispatchItems(JSON.parse(trimmed.slice(index, end))));
+    } catch {
+      return null;
+    }
+    index = end;
+  }
+  return items.length > 0 ? items : null;
 }
 
 function DispatchCards({ raw }: { raw: string }) {

@@ -148,6 +148,22 @@ test("renders agentcrew-dispatch blocks as visible handoff cards", () => {
   assert.match(html, /修改 UsageDashboard\.tsx 为折线图/);
 });
 
+test("renders multiple newline-separated JSON objects inside one agentcrew-dispatch block", () => {
+  const html = render([
+    "第 1 轮开始。",
+    "```agentcrew-dispatch",
+    '{"to":"codex","instruction":"正方立论：死守 1+1=2","return_to_sender":true}',
+    '{"to":"gemini","instruction":"反方立论：死守 1+1=3","return_to_sender":true}',
+    "```",
+  ].join("\n"));
+  assert.doesNotMatch(html, /正在整理派发指令/);
+  assert.equal((html.match(/class="message-dispatch-card"/g) ?? []).length, 2);
+  assert.match(html, /@Codex/);
+  assert.match(html, /正方立论：死守 1\+1=2/);
+  assert.match(html, /@gemini/i);
+  assert.match(html, /反方立论：死守 1\+1=3/);
+});
+
 test("does not treat single tildes as strikethrough in Markdown mode", () => {
   const html = render("nangua@kocotree:~$ docker inspect app\nnangua@kocotree:~$\n\n~~真实删除线~~");
   assert.doesNotMatch(html, /<del>[^<]*docker inspect/);

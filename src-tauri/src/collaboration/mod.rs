@@ -825,6 +825,7 @@ fn tick_with(
             task_results::finish(store, &current, "failed")?;
             member_status(store, &current, "blocked", Some(&error))?;
             store.connect()?.execute("UPDATE group_task_inputs SET status='cancelled' WHERE task_id=?1 AND target_agent=?2 AND status IN ('queued','selected')",params![id,agent]).map_err(|e|e.to_string())?;
+            let _ = dispatch::flush_batch_receipt_after_failure(store, &current);
             note(
                 &*store.connect()?,
                 &current.conversation_id,
