@@ -256,6 +256,8 @@ pub struct Task {
     pub pending_source_agent: String,
     #[serde(skip_serializing)]
     pub pending_source_message: Option<String>,
+    #[serde(skip_serializing)]
+    pub generation: i64,
 }
 
 #[derive(Serialize)]
@@ -287,9 +289,10 @@ fn read_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         workspace_path: row.get(14)?,
         pending_source_agent: row.get(15)?,
         pending_source_message: row.get(16)?,
+        generation: row.get(17)?,
     })
 }
-const COLUMNS: &str = "id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,turn_count,(SELECT COUNT(*) FROM group_task_inputs i WHERE i.task_id=group_tasks.id AND i.status IN ('queued','selected')),sequence_start,thread_id,turn_id,pending_prompt,error,workspace_path,pending_source_agent,pending_source_message";
+const COLUMNS: &str = "id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,turn_count,(SELECT COUNT(*) FROM group_task_inputs i WHERE i.task_id=group_tasks.id AND i.status IN ('queued','selected')),sequence_start,thread_id,turn_id,pending_prompt,error,workspace_path,pending_source_agent,pending_source_message,generation";
 
 pub fn latest(store: &Store, group: &str) -> Result<Option<Task>, String> {
     let mut latest = store.connect()?.query_row(
@@ -318,7 +321,7 @@ pub fn latest(store: &Store, group: &str) -> Result<Option<Task>, String> {
 
 fn member_task(store: &Store, id: &str, agent: &str) -> Result<Task, String> {
     store.connect()?.query_row(
-        "SELECT t.id,t.conversation_id,t.objective,m.status,m.agent,t.codex_model,t.deepseek_model,t.turn_count,0,m.sequence_start,m.thread_id,m.turn_id,m.pending_prompt,m.error,t.workspace_path,m.source_agent,m.source_message FROM group_tasks t JOIN group_task_members m ON m.task_id=t.id WHERE t.id=?1 AND m.agent=?2",
+        "SELECT t.id,t.conversation_id,t.objective,m.status,m.agent,t.codex_model,t.deepseek_model,t.turn_count,0,m.sequence_start,m.thread_id,m.turn_id,m.pending_prompt,m.error,t.workspace_path,m.source_agent,m.source_message,t.generation FROM group_tasks t JOIN group_task_members m ON m.task_id=t.id WHERE t.id=?1 AND m.agent=?2",
         params![id,agent], read_task,
     ).map_err(|e| e.to_string())
 }
@@ -757,6 +760,112 @@ fn prepare_input(store: &Store, current: &Task) -> Result<bool, String> {
     Ok(true)
 }
 
+const STALE_LAUNCH_ERR: &str = "__agentcrew_stale_launch__";
+
+fn launch_still_valid(store: &Store, current: &Task) -> Result<bool, String> {
+    let mut connection = store.connect()?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let globally_paused: bool = tx
+        .query_row("SELECT paused FROM app_controls WHERE id=1", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if globally_paused {
+        return Ok(false);
+    }
+    let valid: bool = tx
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM group_tasks
+                 WHERE id=?1 AND status='running' AND generation=?2
+             ) AND EXISTS(
+                 SELECT 1 FROM group_task_inputs
+                 WHERE task_id=?1
+                   AND target_agent=?3
+                   AND status='selected'
+                   AND generation=?2
+                   AND (?4 IS NULL OR message_id=?4)
+             )",
+            params![
+                current.id,
+                current.generation,
+                current.current_agent,
+                current.pending_source_message
+            ],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(valid)
+}
+
+fn finalize_if_quiescent(store: &Store, id: &str) -> Result<bool, String> {
+    let mut connection = store.connect()?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let state: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status, conversation_id FROM group_tasks WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((status, conversation_id)) = state else {
+        return Ok(false);
+    };
+    if status == "paused" {
+        return Ok(true);
+    }
+    if status != "running" {
+        return Ok(false);
+    }
+    let pending: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND status IN ('starting','running'))
+             OR EXISTS(SELECT 1 FROM group_task_inputs WHERE task_id=?1 AND status IN ('queued','selected'))",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if pending {
+        return Ok(true);
+    }
+    let failed: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND status='blocked')",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let next_status = if failed { "blocked" } else { "idle" };
+    let reason = if failed {
+        "有成员执行未完成，请查看各成员状态和执行记录。"
+    } else {
+        "本轮已回复，正在等待新消息。"
+    };
+    let changed = tx
+        .execute(
+            "UPDATE group_tasks SET status=?2,error=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND status='running'",
+            params![id, next_status, reason],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed > 0 {
+        note(&tx, &conversation_id, reason)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    if changed > 0 {
+        crate::notifications::notify_group_task_state(
+            store,
+            &conversation_id,
+            id,
+            next_status,
+            reason,
+        );
+    }
+    Ok(false)
+}
+
 fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
     if app
         .state::<crate::lifecycle::Lifecycle>()
@@ -781,6 +890,9 @@ fn tick(app: &tauri::AppHandle, id: &str) -> Result<bool, String> {
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err("应用正在退出，已取消本次派发。".into());
+            }
+            if !launch_still_valid(&store, current)? {
+                return Err(STALE_LAUNCH_ERR.to_owned());
             }
             crate::agents::send(
                 app,
@@ -817,49 +929,24 @@ fn tick_with(
     for agent in member_ids(store, id)? {
         let current = member_task(store, id, &agent)?;
         if let Err(error) = tick_member(store, &current, snapshot, send) {
-            finish_attempt(store, &current, "interrupted_unknown", Some(&error))?;
-            let error = match cancel(&current) {
+            let latest_member = member_task(store, id, &agent).unwrap_or(current);
+            finish_attempt(store, &latest_member, "interrupted_unknown", Some(&error))?;
+            let error = match cancel(&latest_member) {
                 Ok(()) => error,
                 Err(stop_error) => format!("{error}；取消未确认：{stop_error}"),
             };
-            task_results::finish(store, &current, "failed")?;
-            member_status(store, &current, "blocked", Some(&error))?;
+            task_results::finish(store, &latest_member, "failed")?;
+            member_status(store, &latest_member, "blocked", Some(&error))?;
             store.connect()?.execute("UPDATE group_task_inputs SET status='cancelled' WHERE task_id=?1 AND target_agent=?2 AND status IN ('queued','selected')",params![id,agent]).map_err(|e|e.to_string())?;
-            let _ = dispatch::flush_batch_receipt_after_failure(store, &current);
+            let _ = dispatch::flush_batch_receipt_after_failure(store, &latest_member);
             note(
                 &*store.connect()?,
-                &current.conversation_id,
+                &latest_member.conversation_id,
                 &format!("{agent} 执行未完成：{error}"),
             )?;
         }
     }
-    let parent = task(store, id)?;
-    if parent.status == "paused" {
-        return Ok(true);
-    }
-    let connection = store.connect()?;
-    let pending: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND status IN ('starting','running')) OR EXISTS(SELECT 1 FROM group_task_inputs WHERE task_id=?1 AND status IN ('queued','selected'))",[id],|r|r.get(0)).map_err(|e|e.to_string())?;
-    if pending {
-        return Ok(true);
-    }
-    let failed: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM group_task_members WHERE task_id=?1 AND status='blocked')",
-            [id],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    change(
-        store,
-        &parent,
-        if failed { "blocked" } else { "idle" },
-        if failed {
-            "有成员执行未完成，请查看各成员状态和执行记录。"
-        } else {
-            "本轮已回复，正在等待新消息。"
-        },
-    )?;
-    Ok(false)
+    finalize_if_quiescent(store, id)
 }
 
 fn tick_member(
@@ -1055,6 +1142,9 @@ fn tick_member(
         change(store, &task(store, &current.id)?, "paused", &err)?;
         return Ok(());
     }
+    if !launch_still_valid(store, &current)? {
+        return Ok(());
+    }
     let prompt = build_prompt(store, &current, &evidence)?;
     let start: i64 = connection
         .query_row(
@@ -1064,9 +1154,33 @@ fn tick_member(
         )
         .map_err(|e| e.to_string())?;
     task_results::begin(store, &current, start, &evidence)?;
-    connection.execute("UPDATE group_tasks SET turn_count=turn_count+1,workspace_path=COALESCE(workspace_path,?2),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![current.id,root]).map_err(|e|e.to_string())?;
-    connection.execute("UPDATE agent_attempts SET phase='launching' WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected') AND phase='reserved'",params![current.id,current.current_agent]).map_err(|e|e.to_string())?;
+    connection.execute("UPDATE group_tasks SET turn_count=turn_count+1,workspace_path=COALESCE(workspace_path,?2),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND status='running' AND generation=?3",params![current.id,root,current.generation]).map_err(|e|e.to_string())?;
+    connection.execute("UPDATE agent_attempts SET phase='launching' WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected' AND generation=?3) AND phase='reserved'",params![current.id,current.current_agent,current.generation]).map_err(|e|e.to_string())?;
     if let Err(error) = send(&current, &prompt) {
+        if error == STALE_LAUNCH_ERR {
+            let paused_now = task(store, &current.id)
+                .map(|t| t.status == "paused")
+                .unwrap_or(false)
+                || store
+                    .connect()
+                    .and_then(|c| {
+                        c.query_row("SELECT paused FROM app_controls WHERE id=1", [], |r| {
+                            r.get::<_, bool>(0)
+                        })
+                        .map_err(|e| e.to_string())
+                    })
+                    .unwrap_or(false);
+            if paused_now {
+                let _ = connection.execute(
+                    "UPDATE agent_attempts SET phase='reserved' WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected' AND generation=?3) AND phase='launching'",
+                    params![current.id, current.current_agent, current.generation],
+                );
+            } else {
+                let _ = finish_attempt(store, &current, "cancelled", None);
+            }
+            let _ = task_results::finish(store, &current, "cancelled");
+            return Ok(());
+        }
         if is_retryable_startup_error(&error) {
             finish_attempt(store, &current, "failed", Some(&error))?;
             task_results::finish(store, &current, "failed")?;
@@ -1093,12 +1207,25 @@ fn tick_member(
     if thread.is_none() && !session["status"].as_str().is_some_and(codex::active) {
         return Err("执行未返回会话标识".into());
     }
-    let tx = connection
-        .unchecked_transaction()
+    let mut commit_conn = store.connect()?;
+    let tx = commit_conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    tx.execute("UPDATE group_task_members SET status='running',sequence_start=?3,thread_id=?4,turn_id=?5 WHERE task_id=?1 AND agent=?2",params![current.id,current.current_agent,start,thread,turn]).map_err(|e|e.to_string())?;
-    tx.execute("UPDATE agent_attempts SET phase='running',native_run_id=?3 WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected')",params![current.id,current.current_agent,thread.unwrap_or("")]).map_err(|e|e.to_string())?;
-    tx.execute("UPDATE group_task_inputs SET status='delivered' WHERE task_id=?1 AND target_agent=?2 AND status='selected'",params![current.id,current.current_agent]).map_err(|e|e.to_string())?;
+    let still_current: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_tasks WHERE id=?1 AND status='running' AND generation=?2)
+             AND EXISTS(SELECT 1 FROM group_task_inputs WHERE task_id=?1 AND target_agent=?3 AND status='selected' AND generation=?2)",
+            params![current.id, current.generation, current.current_agent],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !still_current {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    tx.execute("UPDATE group_task_members SET status='running',sequence_start=?3,thread_id=?4,turn_id=?5 WHERE task_id=?1 AND agent=?2 AND EXISTS(SELECT 1 FROM group_tasks WHERE id=?1 AND status='running' AND generation=?6)",params![current.id,current.current_agent,start,thread,turn,current.generation]).map_err(|e|e.to_string())?;
+    tx.execute("UPDATE agent_attempts SET phase='running',native_run_id=?3 WHERE id IN (SELECT attempt_id FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND status='selected' AND generation=?4)",params![current.id,current.current_agent,thread.unwrap_or(""),current.generation]).map_err(|e|e.to_string())?;
+    tx.execute("UPDATE group_task_inputs SET status='delivered' WHERE task_id=?1 AND target_agent=?2 AND status='selected' AND generation=?3",params![current.id,current.current_agent,current.generation]).map_err(|e|e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     reset_member_watch(&current.id, &current.current_agent, start);
     Ok(())

@@ -783,3 +783,215 @@ fn parallel_dispatch_flushes_merged_receipt_when_remaining_sibling_fails() {
     assert!(lead_review.pending_prompt.contains("正方已提交观点。"));
     assert!(lead_review.pending_prompt.contains("gemini（未完成）"));
 }
+
+#[test]
+fn parallel_dispatch_flushes_receipt_when_sibling_fails_during_launch() {
+    let (_dir, store, group) = three_member_fixture();
+    enqueue(&store, "deepseek", "req-debate-launch-fail");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 主持辩论'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        concat!(
+            "```agentcrew-dispatch\n",
+            "[{\"to\":\"codex\",\"instruction\":\"正方请立论\",\"return_to_sender\":true,\"mode\":\"read_only\"},",
+            "{\"to\":\"gemini\",\"instruction\":\"反方请立论\",\"return_to_sender\":true,\"mode\":\"read_only\"}]\n",
+            "```",
+        ),
+    );
+    // Delay gemini's first pickup so codex finishes and waits at the barrier first,
+    // reproducing the exact #10 scenario where sibling C fails during launch after B finished.
+    let delayed = std::cell::Cell::new(false);
+    let tick1 = tick_with(
+        &store,
+        "task",
+        &|current| providers.snapshot(current),
+        &|current, prompt| {
+            if current.current_agent == "gemini" && !delayed.get() {
+                delayed.set(true);
+                return Err("无法启动 Gemini CLI ACP：临时失败".into());
+            }
+            providers.send(&store, current, prompt)
+        },
+        &|current| providers.cancel(current),
+    )
+    .unwrap();
+    assert!(tick1);
+    assert!(delayed.get());
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE group_task_inputs SET next_attempt_at=unixepoch()+3600 WHERE task_id='task' AND target_agent='gemini' AND status='queued'",
+            [],
+        )
+        .unwrap();
+
+    // Codex launches and finishes while gemini is waiting to retry.
+    assert!(providers.tick(&store));
+    providers.finish(&store, &group, "codex", "正方已提交观点。");
+    assert!(providers.tick(&store));
+    assert_eq!(member_task(&store, "task", "deepseek").unwrap().status, "completed");
+
+    // Make gemini eligible immediately, then fail fatally during launch.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE group_task_inputs SET next_attempt_at=0 WHERE task_id='task' AND target_agent='gemini' AND status='queued'",
+            [],
+        )
+        .unwrap();
+    let launch_attempts = std::cell::Cell::new(0usize);
+    let tick_fail = tick_with(
+        &store,
+        "task",
+        &|current| providers.snapshot(current),
+        &|current, prompt| {
+            if current.current_agent == "gemini" {
+                launch_attempts.set(launch_attempts.get() + 1);
+                return Err("fatal gemini launch failure".into());
+            }
+            providers.send(&store, current, prompt)
+        },
+        &|current| providers.cancel(current),
+    )
+    .unwrap();
+    assert!(tick_fail);
+    assert_eq!(launch_attempts.get(), 1);
+
+    // The failed gemini attempt created by prepare_input must be marked interrupted_unknown.
+    let gemini_attempt_phase: String = store
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT a.phase FROM agent_attempts a
+             JOIN group_task_inputs i ON i.attempt_id = a.id
+             WHERE i.task_id='task' AND i.target_agent='gemini'
+             ORDER BY i.id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(gemini_attempt_phase, "interrupted_unknown");
+
+    // Deepseek must now wake up with codex's completed reply and gemini's failure notice.
+    assert!(providers.tick(&store));
+    let lead_review = member_task(&store, "task", "deepseek").unwrap();
+    assert!(lead_review.pending_prompt.contains("正方已提交观点。"));
+    assert!(lead_review.pending_prompt.contains("gemini（未完成）"));
+}
+
+#[test]
+fn cancelled_task_during_launch_does_not_start_or_overwrite_cancelled_state() {
+    // Case A: cancel happens before send acquires ExecutionGate and launch_still_valid rejects it.
+    let (_dir, store, _group) = fixture();
+    store
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM group_task_inputs", [])
+        .unwrap();
+    enqueue(&store, "codex", "msg-stale-before-send");
+    let launched = std::cell::Cell::new(false);
+    let _ = tick_with(
+        &store,
+        "task",
+        &|_| Ok(Value::Null),
+        &|current, _| {
+            // Simulate user clicking Stop right before send checks launch_still_valid.
+            change(&store, &task(&store, "task").unwrap(), "cancelled", "用户已停止")?;
+            if !launch_still_valid(&store, current)? {
+                return Err(STALE_LAUNCH_ERR.to_owned());
+            }
+            launched.set(true);
+            Ok(())
+        },
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert!(!launched.get());
+    assert_eq!(task(&store, "task").unwrap().status, "cancelled");
+    assert_ne!(member_task(&store, "task", "codex").unwrap().status, "running");
+    assert_ne!(member_task(&store, "task", "codex").unwrap().status, "blocked");
+    let input_status: String = store
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='msg-stale-before-send'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(input_status, "cancelled");
+
+    // Case B: cancel happens after send returns Ok(()) but before post-launch DB commit.
+    let (_dir2, store2, _group2) = fixture();
+    store2
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM group_task_inputs", [])
+        .unwrap();
+    enqueue(&store2, "codex", "msg-stale-after-send");
+    let _ = tick_with(
+        &store2,
+        "task",
+        &|_| Ok(json!({"thread_id":"th-late","turn_id":"turn-late","status":"running"})),
+        &|_, _| {
+            change(&store2, &task(&store2, "task").unwrap(), "cancelled", "用户已停止")?;
+            Ok(())
+        },
+        &|_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(task(&store2, "task").unwrap().status, "cancelled");
+    assert_ne!(member_task(&store2, "task", "codex").unwrap().status, "running");
+    let input_status2: String = store2
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='msg-stale-after-send'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(input_status2, "cancelled");
+}
+
+#[test]
+fn finalize_if_quiescent_checks_and_updates_atomically() {
+    let (_dir, store, _group) = fixture();
+    store
+        .connect()
+        .unwrap()
+        .execute("DELETE FROM group_task_inputs", [])
+        .unwrap();
+    // With a queued input present, task stays running.
+    enqueue(&store, "codex", "msg-pending");
+    assert!(finalize_if_quiescent(&store, "task").unwrap());
+    assert_eq!(task(&store, "task").unwrap().status, "running");
+
+    // Once no queued/selected inputs or starting/running members remain, transitions to idle.
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE group_task_inputs SET status='delivered' WHERE task_id='task'",
+            [],
+        )
+        .unwrap();
+    assert!(!finalize_if_quiescent(&store, "task").unwrap());
+    assert_eq!(task(&store, "task").unwrap().status, "idle");
+
+    // A cancelled task is never overwritten back to idle.
+    change(&store, &task(&store, "task").unwrap(), "cancelled", "已停止").unwrap();
+    assert!(!finalize_if_quiescent(&store, "task").unwrap());
+    assert_eq!(task(&store, "task").unwrap().status, "cancelled");
+}
