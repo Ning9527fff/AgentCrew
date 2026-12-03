@@ -603,7 +603,7 @@ fn load_history(store: &Store, conversation: &str) -> Result<Vec<(String, String
     let mut stmt = conn
         .prepare(
             "SELECT role, text FROM codex_messages
-             WHERE conversation_id=?1 AND role IN ('user','assistant')
+             WHERE conversation_id=?1 AND role IN ('user','assistant','assignment')
              ORDER BY rowid DESC LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
@@ -616,6 +616,16 @@ fn load_history(store: &Store, conversation: &str) -> Result<Vec<(String, String
         .map_err(|e| e.to_string())?;
     rows.reverse();
     Ok(rows)
+}
+
+fn build_chat_messages(history: &[(String, String)]) -> Vec<Value> {
+    history
+        .iter()
+        .map(|(r, content)| {
+            let role = if r == "assistant" { "assistant" } else { "user" };
+            json!({ "role": role, "content": content })
+        })
+        .collect()
 }
 
 impl Runtime {
@@ -699,6 +709,11 @@ impl Runtime {
             tx.execute(
                 "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,?3,?4,?5)",
                 params![conversation, format!("api:in:{turn_id}"), role, text, agent_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'task_start','running',?3)",
+                params![conversation, format!("api:start:{turn_id}"), agent_id],
             )
             .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
@@ -842,6 +857,15 @@ impl Runtime {
         }
         Ok(json!({ "cancelled": true }))
     }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut map) = self.active_cancels.lock() {
+            for (_, (flag, handle)) in map.drain() {
+                flag.store(true, Ordering::SeqCst);
+                handle.abort();
+            }
+        }
+    }
 }
 
 fn compose_system_prompt(base_prompt: &str, extra_context: Option<&str>) -> Option<String> {
@@ -880,10 +904,7 @@ async fn run_openai_stream(
     if let Some(sys) = compose_system_prompt(&cfg.system_prompt, extra_context) {
         messages.push(json!({ "role": "system", "content": sys }));
     }
-    for (r, content) in history {
-        let role = if r == "assistant" { "assistant" } else { "user" };
-        messages.push(json!({ "role": role, "content": content }));
-    }
+    messages.extend(build_chat_messages(history));
 
     let mut body = json!({
         "model": model,
@@ -1056,11 +1077,7 @@ async fn run_anthropic_stream(
         endpoint_url(&cfg.base_url, "/v1/messages")
     };
 
-    let mut messages: Vec<Value> = Vec::new();
-    for (r, content) in history {
-        let role = if r == "assistant" { "assistant" } else { "user" };
-        messages.push(json!({ "role": role, "content": content }));
-    }
+    let messages = build_chat_messages(history);
 
     let mut body = json!({
         "model": model,
@@ -1181,4 +1198,52 @@ async fn run_anthropic_stream(
     }
 
     Ok((in_tok, out_tok, cached_tok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_history_includes_group_assignments_and_maps_to_user() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("app.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO conversations(id, workspace_path) VALUES('runtime:api-1', '.')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id, item_id, role, text, agent) VALUES
+             ('runtime:api-1', 'in-1', 'assignment', '请评估方案 A', 'api-reviewer'),
+             ('runtime:api-1', 'start-1', 'task_start', 'running', 'api-reviewer'),
+             ('runtime:api-1', 'think-1', 'thinking', 'internal thoughts', 'api-reviewer'),
+             ('runtime:api-1', 'msg-1', 'assistant', '方案 A 可行', 'api-reviewer'),
+             ('runtime:api-1', 'end-1', 'task_end', 'completed', 'api-reviewer'),
+             ('runtime:api-1', 'in-2', 'assignment', '补充性能风险', 'api-reviewer')",
+            [],
+        )
+        .unwrap();
+
+        let history = load_history(&store, "runtime:api-1").unwrap();
+        assert_eq!(
+            history,
+            vec![
+                ("assignment".to_owned(), "请评估方案 A".to_owned()),
+                ("assistant".to_owned(), "方案 A 可行".to_owned()),
+                ("assignment".to_owned(), "补充性能风险".to_owned()),
+            ]
+        );
+
+        let messages = build_chat_messages(&history);
+        assert_eq!(
+            messages,
+            vec![
+                json!({ "role": "user", "content": "请评估方案 A" }),
+                json!({ "role": "assistant", "content": "方案 A 可行" }),
+                json!({ "role": "user", "content": "补充性能风险" }),
+            ]
+        );
+    }
 }

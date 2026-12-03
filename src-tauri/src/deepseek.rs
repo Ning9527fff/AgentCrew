@@ -680,7 +680,8 @@ fn set_status(
 }
 
 pub fn ensure_idle(store: &Store) -> Result<(), String> {
-    let busy:bool=store.connect()?.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    let conn = store.connect()?;
+    let busy = crate::providers::has_any_active_session(&conn)?;
     if busy {
         Err("已有任务正在执行，请先完成或取消。".into())
     } else {

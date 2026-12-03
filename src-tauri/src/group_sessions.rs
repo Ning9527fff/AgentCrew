@@ -65,7 +65,15 @@ impl Store {
         let previous: Option<bool> = tx.query_row("SELECT archived FROM group_sessions WHERE conversation_id=?1 AND group_id=?2",params![id,group],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
         let previous = previous.ok_or("会话不属于当前群聊。")?;
         if archived && !previous {
-            let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id=?1 AND status IN ('running','paused','cancelling')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",[id],|r|r.get(0)).map_err(|e|e.to_string())?;
+            let task_busy: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id=?1 AND status IN ('running','paused','cancelling'))",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let busy =
+                task_busy || crate::providers::has_active_session_for_conversation(&tx, id)?;
             if busy { return Err("请先完成或停止本会话的任务，再归档。".into()); }
         }
         tx.execute("UPDATE group_sessions SET name=?3,archived=?4 WHERE conversation_id=?1 AND group_id=?2",params![id,group,title,archived]).map_err(|e|e.to_string())?;
@@ -83,13 +91,21 @@ impl Store {
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM group_sessions WHERE group_id=?1 AND conversation_id=?2)",params![group,id],|r|r.get(0)).map_err(|e|e.to_string())?;
         if !exists { return Err("会话不属于当前群聊或已删除。".into()); }
-        let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id=?1 AND status IN ('running','paused','cancelling')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",[id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let task_busy: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id=?1 AND status IN ('running','paused','cancelling'))",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let busy = task_busy || crate::providers::has_active_session_for_conversation(&tx, id)?;
         if busy { return Err("请先完成或停止本会话的任务，再删除。".into()); }
         crate::agents::clear_bindings(&tx,id)?;
+        crate::providers::delete_sessions_for_conversation(&tx, id)?;
         for table in ["group_task_steps", "group_task_inputs", "group_task_members"] {
             tx.execute(&format!("DELETE FROM {table} WHERE task_id IN (SELECT id FROM group_tasks WHERE conversation_id=?1)"),[id]).map_err(|e|e.to_string())?;
         }
-        for table in ["group_tasks", "group_message_summaries", "codex_messages", "codex_sessions", "deepseek_sessions", "gemini_sessions", "reasoning_preferences", "speed_preferences", "group_sessions"] {
+        for table in ["group_tasks", "group_message_summaries", "codex_messages", "reasoning_preferences", "speed_preferences", "group_sessions"] {
             tx.execute(&format!("DELETE FROM {table} WHERE conversation_id=?1"),[id]).map_err(|e|e.to_string())?;
         }
         // The default conversation also hosts the parent group and must remain addressable.

@@ -150,7 +150,14 @@ impl Store {
         let tx = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let running:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id IN (SELECT conversation_id FROM group_sessions WHERE group_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE conversation_id IN (SELECT conversation_id FROM group_sessions WHERE group_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT a.runtime_conversation_id FROM agent_sessions a JOIN group_sessions s ON s.conversation_id=a.conversation_id WHERE s.group_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id IN (SELECT conversation_id FROM group_sessions WHERE group_id=?1) AND status IN ('running','paused','cancelling'))",[id],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let task_running: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id IN (SELECT conversation_id FROM group_sessions WHERE group_id=?1) AND status IN ('running','paused','cancelling'))",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let running = task_running || crate::providers::has_active_session_for_group(&tx, id)?;
         if running {
             return Err(
                 "请先完成或取消当前任务（含暂停的自动协作），再修改群成员或关联项目。".into(),
@@ -260,23 +267,25 @@ impl Store {
         };
         // Check every conversation before removing any provider bindings.
         for conversation in &conversations {
-            let busy: bool = tx.query_row(
-                "WITH session_ids AS (SELECT ?1 AS id UNION SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1)
-                 SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id=?1 AND status IN ('running','paused','cancelling'))
-                 OR EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id IN (SELECT id FROM session_ids) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
-                 OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE conversation_id IN (SELECT id FROM session_ids) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
-                 OR EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT id FROM session_ids) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",
-                [conversation], |row| row.get(0),
-            ).map_err(|e| e.to_string())?;
+            let task_busy: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM group_tasks WHERE conversation_id=?1 AND status IN ('running','paused','cancelling'))",
+                    [conversation],
+                    |row| row.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let busy = task_busy
+                || crate::providers::has_active_session_for_conversation(&tx, conversation)?;
             if busy { return Err("请先完成或取消群内所有任务（含暂停或停止中的任务），再删除群。".into()); }
         }
         for conversation in &conversations {
             crate::agents::clear_bindings(&tx, conversation)?;
+            crate::providers::delete_sessions_for_conversation(&tx, conversation)?;
             for table in ["group_task_steps", "group_task_inputs", "group_task_members"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE task_id IN (SELECT id FROM group_tasks WHERE conversation_id=?1)"), [conversation])
                     .map_err(|e| e.to_string())?;
             }
-            for table in ["group_tasks", "group_message_summaries", "codex_messages", "codex_sessions", "deepseek_sessions", "gemini_sessions", "reasoning_preferences", "speed_preferences", "group_sessions"] {
+            for table in ["group_tasks", "group_message_summaries", "codex_messages", "reasoning_preferences", "speed_preferences", "group_sessions"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE conversation_id=?1"), [conversation])
                     .map_err(|e| e.to_string())?;
             }
@@ -381,5 +390,91 @@ mod tests {
             .create_group("invalid", vec!["unknown".into()], None)
             .is_err());
         assert!(store.resolve_chat(None, Some("missing")).is_err());
+    }
+
+    #[test]
+    fn busy_guards_block_group_and_session_mutations_for_claude_and_api_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("app.sqlite")).unwrap();
+        let group = store
+            .create_group_in(
+                "协作测试群",
+                vec!["codex".into()],
+                None,
+                &temp.path().join("groups"),
+            )
+            .unwrap();
+        let extra_session = store.create_group_session(&group.id, "第二会话").unwrap();
+
+        {
+            let conn = store.connect().unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO agents(id,display_name,provider_kind,runtime_kind,registration_state,availability,enabled)
+                 VALUES('claude','Claude','claude','claude-code-cli','active','ready',1),
+                       ('api-custom','API Custom','api','api-http','active','ready',1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        for (agent_id, table, runtime_id) in [
+            ("claude", "claude_sessions", "runtime:claude-busy"),
+            ("api-custom", "api_sessions", "runtime:api-busy"),
+        ] {
+            {
+                let conn = store.connect().unwrap();
+                conn.execute(
+                    "INSERT INTO conversations(id, workspace_path) VALUES(?1, '.')",
+                    [runtime_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_sessions(agent_id, conversation_id, runtime_conversation_id, workspace_path) VALUES(?1, ?2, ?3, '.')",
+                    params![agent_id, &extra_session.id, runtime_id],
+                )
+                .unwrap();
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table}(conversation_id, thread_id, turn_id, model, runtime_version, workspace_path, status)
+                         VALUES(?1, 'th-1', 'turn-1', 'test-model', '1.0', '.', 'running')"
+                    ),
+                    [runtime_id],
+                )
+                .unwrap();
+            }
+
+            assert!(store
+                .update_group(&group.id, "改名测试", vec!["codex".into()], None)
+                .is_err());
+            assert!(store
+                .update_group_session(&group.id, &extra_session.id, "第二会话", true)
+                .is_err());
+            assert!(store
+                .delete_group_session(&group.id, &extra_session.id)
+                .is_err());
+            assert!(store.delete_group(&group.id).is_err());
+            assert!(crate::deepseek::ensure_idle(&store).is_err());
+
+            {
+                let conn = store.connect().unwrap();
+                conn.execute(
+                    &format!("UPDATE {table} SET status='completed' WHERE conversation_id=?1"),
+                    [runtime_id],
+                )
+                .unwrap();
+            }
+            assert!(crate::deepseek::ensure_idle(&store).is_ok());
+            assert!(store
+                .update_group(&group.id, "改名成功", vec!["codex".into()], None)
+                .is_ok());
+        }
+
+        assert!(store
+            .update_group_session(&group.id, &extra_session.id, "第二会话", true)
+            .is_ok());
+        assert!(store
+            .delete_group_session(&group.id, &extra_session.id)
+            .is_ok());
+        assert!(store.delete_group(&group.id).is_ok());
     }
 }

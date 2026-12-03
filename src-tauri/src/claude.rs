@@ -687,4 +687,12 @@ impl Runtime {
         }
         Ok(json!({ "cancelled": true }))
     }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut map) = self.running_pids.lock() {
+            for (_, pid) in map.drain() {
+                kill_pid(pid);
+            }
+        }
+    }
 }

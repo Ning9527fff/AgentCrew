@@ -596,3 +596,96 @@ pub fn resolve(provider_kind: &str) -> Result<&'static dyn ProviderAdapter, Stri
 pub fn driver(provider_kind: &str) -> Option<ProviderDriver> {
     resolve(provider_kind).ok().map(|adapter| adapter.driver())
 }
+
+pub const ACTIVE_SESSION_STATUSES: &str =
+    "('starting','running','waiting_approval','cancel_requested','stopping')";
+
+pub fn has_active_session_for_conversation(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+) -> Result<bool, String> {
+    for adapter in all() {
+        let table = adapter.driver().session_table;
+        let sql = format!(
+            "WITH session_ids AS (
+                 SELECT ?1 AS id
+                 UNION
+                 SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM {table}
+                 WHERE conversation_id IN (SELECT id FROM session_ids)
+                   AND status IN {ACTIVE_SESSION_STATUSES}
+             )"
+        );
+        let active: bool = conn
+            .query_row(&sql, [conversation_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if active {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn has_active_session_for_group(
+    conn: &rusqlite::Connection,
+    group_id: &str,
+) -> Result<bool, String> {
+    for adapter in all() {
+        let table = adapter.driver().session_table;
+        let sql = format!(
+            "WITH session_ids AS (
+                 SELECT conversation_id AS id FROM group_sessions WHERE group_id=?1
+                 UNION
+                 SELECT a.runtime_conversation_id AS id
+                 FROM agent_sessions a
+                 JOIN group_sessions s ON s.conversation_id=a.conversation_id
+                 WHERE s.group_id=?1
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM {table}
+                 WHERE conversation_id IN (SELECT id FROM session_ids)
+                   AND status IN {ACTIVE_SESSION_STATUSES}
+             )"
+        );
+        let active: bool = conn
+            .query_row(&sql, [group_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if active {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn has_any_active_session(conn: &rusqlite::Connection) -> Result<bool, String> {
+    for adapter in all() {
+        let table = adapter.driver().session_table;
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM {table} WHERE status IN {ACTIVE_SESSION_STATUSES})"
+        );
+        let active: bool = conn
+            .query_row(&sql, [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if active {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn delete_sessions_for_conversation(
+    conn: &rusqlite::Connection,
+    conversation_id: &str,
+) -> Result<(), String> {
+    for adapter in all() {
+        let table = adapter.driver().session_table;
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE conversation_id=?1"),
+            [conversation_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
