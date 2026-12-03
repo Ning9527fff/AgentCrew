@@ -381,7 +381,15 @@ impl Client {
                 let delta = p["delta"].as_str().unwrap_or("");
                 connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text) SELECT conversation_id,?2,'assistant',?3 FROM codex_sessions WHERE thread_id=?1 ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text || excluded.text", params![thread, item_id, delta]).map_err(|e| e.to_string())?;
                 if let Some(cid) = conversation_id.as_deref() {
-                    crate::events::emit_delta(cid, item_id, "assistant", Some("codex"), "append", delta);
+                    let end_chars: Option<u64> = connection
+                        .query_row(
+                            "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
+                            params![cid, item_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .ok()
+                        .and_then(|v| u64::try_from(v).ok());
+                    crate::events::emit_delta_with_end(cid, item_id, "assistant", Some("codex"), "append", delta, end_chars);
                 }
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -391,7 +399,15 @@ impl Client {
                     let reasoning_id = format!("reasoning:{item_id}");
                     connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text) SELECT conversation_id,?2,'thinking',?3 FROM codex_sessions WHERE thread_id=?1 ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text || excluded.text", params![thread, &reasoning_id, delta]).map_err(|e| e.to_string())?;
                     if let Some(cid) = conversation_id.as_deref() {
-                        crate::events::emit_delta(cid, reasoning_id, "thinking", Some("codex"), "append", delta);
+                        let end_chars: Option<u64> = connection
+                            .query_row(
+                                "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
+                                params![cid, &reasoning_id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok()
+                            .and_then(|v| u64::try_from(v).ok());
+                        crate::events::emit_delta_with_end(cid, reasoning_id, "thinking", Some("codex"), "append", delta, end_chars);
                     }
                 }
             }
@@ -410,7 +426,15 @@ impl Client {
                 if !item_id.is_empty() && !delta.is_empty() {
                     connection.execute("UPDATE codex_messages SET text=text || ?3 WHERE conversation_id=(SELECT conversation_id FROM codex_sessions WHERE thread_id=?1) AND item_id=?2", params![thread, item_id, delta]).map_err(|e| e.to_string())?;
                     if let Some(cid) = conversation_id.as_deref() {
-                        crate::events::emit_delta(cid, item_id, "tool", Some("codex"), "append", delta);
+                        let end_chars: Option<u64> = connection
+                            .query_row(
+                                "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
+                                params![cid, item_id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok()
+                            .and_then(|v| u64::try_from(v).ok());
+                        crate::events::emit_delta_with_end(cid, item_id, "tool", Some("codex"), "append", delta, end_chars);
                     }
                 }
             }

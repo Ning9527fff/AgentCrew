@@ -123,6 +123,9 @@ export interface ApprovalItem {
 }
 export interface Snapshot {
   conversation_id?: string;
+  event_seq?: number;
+  live_seq?: Record<string, number>;
+  needs_resync?: boolean;
   sessions?: Partial<Record<string, Snapshot["session"]>>;
   context_usage?: Record<string, ContextUsage>;
   compacting_agent?: string | null;

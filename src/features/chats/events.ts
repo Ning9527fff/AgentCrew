@@ -21,6 +21,7 @@ export interface StreamDelta {
   agent?: string;
   mode: "append" | "replace";
   text: string;
+  end_chars?: number;
 }
 
 export interface StreamBatchEvent {
@@ -53,42 +54,117 @@ export interface CoalescedSync {
   resyncAll: boolean;
 }
 
-export function applyStreamDeltas(snapshot: Snapshot, deltas: StreamDelta[]): Snapshot {
+function codePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+export function applyStreamDeltas(snapshot: Snapshot, deltas: StreamDelta[], seq?: number): Snapshot {
   const activeConversationId = snapshot.conversation_id;
   if (!activeConversationId || !deltas.length) return snapshot;
 
   let messages: Message[] | null = null;
-  const indexById = new Map<string, number>();
+  let liveSeq: Record<string, number> | null = null;
+  let needsResync = Boolean(snapshot.needs_resync);
+  let needsResyncChanged = false;
+  let indexById: Map<string, number> | null = null;
+
+  const ensureIndex = () => {
+    if (!indexById) {
+      indexById = new Map<string, number>();
+      const source = messages ?? snapshot.messages;
+      for (let i = 0; i < source.length; i += 1) {
+        indexById.set(source[i].id, i);
+      }
+    }
+    return indexById;
+  };
+
+  const ensureMessages = () => {
+    if (!messages) {
+      messages = snapshot.messages.slice();
+      ensureIndex();
+    }
+    return messages;
+  };
+
+  const recordLiveSeq = (itemId: string) => {
+    if (typeof seq !== "number" || seq <= 0) return;
+    const existing = liveSeq ? liveSeq[itemId] : snapshot.live_seq?.[itemId];
+    if (existing !== undefined && existing >= seq) return;
+    if (!liveSeq) {
+      liveSeq = { ...(snapshot.live_seq ?? {}) };
+    }
+    liveSeq[itemId] = seq;
+  };
 
   for (const delta of deltas) {
     if (delta.conversation_id !== activeConversationId) continue;
     if (delta.mode === "append" && !delta.text) continue;
 
-    if (!messages) {
-      messages = snapshot.messages.slice();
-      for (let i = 0; i < messages.length; i += 1) {
-        indexById.set(messages[i].id, i);
-      }
-    }
+    const indexMap = ensureIndex();
+    const existingIndex = indexMap.get(delta.item_id);
+    const currentList = messages ?? snapshot.messages;
+    const current = existingIndex !== undefined ? currentList[existingIndex] : undefined;
 
-    const existingIndex = indexById.get(delta.item_id);
-    if (existingIndex !== undefined) {
-      const current = messages[existingIndex];
-      const nextText = delta.mode === "append" ? current.text + delta.text : delta.text;
-      if (
-        nextText === current.text &&
-        current.role === delta.role &&
-        (delta.agent === undefined || current.agent === delta.agent)
-      ) {
+    if (delta.mode === "append" && typeof delta.end_chars === "number") {
+      const cur = current ? codePointLength(current.text) : 0;
+      const deltaChars = Array.from(delta.text);
+      const deltaLen = deltaChars.length;
+      const start = delta.end_chars - deltaLen;
+
+      if (cur < start) {
+        if (!needsResync) {
+          needsResync = true;
+          needsResyncChanged = true;
+        }
         continue;
       }
-      messages[existingIndex] = {
-        ...current,
-        role: delta.role,
-        agent: delta.agent ?? current.agent,
-        text: nextText,
-      };
+      if (cur >= delta.end_chars) {
+        continue;
+      }
+
+      const appendText = cur === start ? delta.text : deltaChars.slice(cur - start).join("");
+      const nextMessages = ensureMessages();
+      if (existingIndex !== undefined && current) {
+        nextMessages[existingIndex] = {
+          ...current,
+          role: delta.role,
+          agent: delta.agent ?? current.agent,
+          text: current.text + appendText,
+        };
+      } else {
+        const created: Message = {
+          id: delta.item_id,
+          role: delta.role,
+          text: appendText,
+          agent: delta.agent,
+          created_at: new Date().toISOString(),
+        };
+        indexMap.set(created.id, nextMessages.length);
+        nextMessages.push(created);
+      }
+      recordLiveSeq(delta.item_id);
+      continue;
+    }
+
+    if (existingIndex !== undefined && current) {
+      const nextText = delta.mode === "append" ? current.text + delta.text : delta.text;
+      if (
+        nextText !== current.text ||
+        current.role !== delta.role ||
+        (delta.agent !== undefined && current.agent !== delta.agent)
+      ) {
+        const nextMessages = ensureMessages();
+        nextMessages[existingIndex] = {
+          ...current,
+          role: delta.role,
+          agent: delta.agent ?? current.agent,
+          text: nextText,
+        };
+      }
+      recordLiveSeq(delta.item_id);
     } else {
+      const nextMessages = ensureMessages();
       const created: Message = {
         id: delta.item_id,
         role: delta.role,
@@ -96,12 +172,21 @@ export function applyStreamDeltas(snapshot: Snapshot, deltas: StreamDelta[]): Sn
         agent: delta.agent,
         created_at: new Date().toISOString(),
       };
-      indexById.set(created.id, messages.length);
-      messages.push(created);
+      indexMap.set(created.id, nextMessages.length);
+      nextMessages.push(created);
+      recordLiveSeq(delta.item_id);
     }
   }
 
-  return messages ? { ...snapshot, messages } : snapshot;
+  if (!messages && !liveSeq && !needsResyncChanged) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    ...(messages ? { messages } : {}),
+    ...(liveSeq ? { live_seq: liveSeq } : {}),
+    ...(needsResyncChanged ? { needs_resync: needsResync } : {}),
+  };
 }
 
 const STREAMABLE_ROLES = new Set(["assistant", "thinking", "tool"]);
@@ -117,6 +202,58 @@ export function mergeSnapshotWithLiveStream(prev: Snapshot, incoming: Snapshot):
     !prev.messages.length
   ) {
     return incoming;
+  }
+
+  if (typeof incoming.event_seq === "number") {
+    const eventSeq = incoming.event_seq;
+    const prevLiveSeq = prev.live_seq ?? {};
+    const prevById = new Map<string, Message>();
+    for (const m of prev.messages) {
+      prevById.set(m.id, m);
+    }
+
+    let changed = false;
+    const incomingIds = new Set<string>();
+    const merged = incoming.messages.map(msg => {
+      incomingIds.add(msg.id);
+      const live = prevById.get(msg.id);
+      if (
+        live &&
+        (prevLiveSeq[msg.id] ?? 0) > eventSeq &&
+        live.role === msg.role
+      ) {
+        if (live.text !== msg.text) {
+          changed = true;
+          return { ...msg, text: live.text };
+        }
+      }
+      return msg;
+    });
+
+    for (const prevMsg of prev.messages) {
+      if (!incomingIds.has(prevMsg.id) && (prevLiveSeq[prevMsg.id] ?? 0) > eventSeq) {
+        merged.push(prevMsg);
+        changed = true;
+      }
+    }
+
+    const nextLiveSeq: Record<string, number> = {};
+    let hasLiveSeq = false;
+    for (const [id, seq] of Object.entries(prevLiveSeq)) {
+      if (seq > eventSeq) {
+        nextLiveSeq[id] = seq;
+        hasLiveSeq = true;
+      }
+    }
+
+    if (!changed && !hasLiveSeq) {
+      return incoming;
+    }
+    return {
+      ...incoming,
+      ...(changed ? { messages: merged } : {}),
+      ...(hasLiveSeq ? { live_seq: nextLiveSeq } : {}),
+    };
   }
 
   const anyActive =
@@ -173,7 +310,7 @@ export function mergeSnapshotWithLiveStream(prev: Snapshot, incoming: Snapshot):
 }
 
 export interface RealtimeHandlers {
-  onStream: (deltas: StreamDelta[]) => void;
+  onStream: (deltas: StreamDelta[], seq?: number) => void;
   onSync: (batch: CoalescedSync) => void;
 }
 
@@ -256,7 +393,7 @@ export function subscribeRealtimeEvents(handlers: RealtimeHandlers): () => void 
     if (!payload) return;
     trackSeq(payload.seq);
     if (payload.deltas?.length) {
-      handlers.onStream(payload.deltas);
+      handlers.onStream(payload.deltas, payload.seq);
     }
   }).then(unlisten => {
     if (disposed) unlisten();

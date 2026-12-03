@@ -701,7 +701,23 @@ impl Client {
                     let mut item = self.thought_id.lock().map_err(|e| e.to_string())?;
                     let id = item.get_or_insert_with(|| format!("gemini:thought:{}", uuid::Uuid::new_v4()));
                     connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'thinking',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text||excluded.text",params![self.conversation,id.as_str(),text]).map_err(|e|e.to_string())?;
-                    crate::events::emit_delta(&logical_cid, id.as_str(), "thinking", Some("gemini"), "append", text);
+                    let end_chars: Option<u64> = connection
+                        .query_row(
+                            "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
+                            params![self.conversation, id.as_str()],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .ok()
+                        .and_then(|v| u64::try_from(v).ok());
+                    crate::events::emit_delta_with_end(
+                        &logical_cid,
+                        id.as_str(),
+                        "thinking",
+                        Some("gemini"),
+                        "append",
+                        text,
+                        end_chars,
+                    );
                 }
             }
             Some("agent_message_chunk") if update["content"]["type"] == "text" => {
@@ -710,7 +726,23 @@ impl Client {
                 let mut item = self.message_id.lock().map_err(|e| e.to_string())?;
                 let id = item.get_or_insert_with(|| format!("gemini:{}", uuid::Uuid::new_v4()));
                 connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'assistant',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text||excluded.text",params![self.conversation,id.as_str(),text]).map_err(|e|e.to_string())?;
-                crate::events::emit_delta(&logical_cid, id.as_str(), "assistant", Some("gemini"), "append", text);
+                let end_chars: Option<u64> = connection
+                    .query_row(
+                        "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
+                        params![self.conversation, id.as_str()],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok());
+                crate::events::emit_delta_with_end(
+                    &logical_cid,
+                    id.as_str(),
+                    "assistant",
+                    Some("gemini"),
+                    "append",
+                    text,
+                    end_chars,
+                );
             }
             Some("tool_call" | "tool_call_update") => {
                 *self.message_id.lock().map_err(|e| e.to_string())? = None;

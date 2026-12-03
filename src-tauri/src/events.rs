@@ -21,6 +21,8 @@ pub struct StreamDelta {
     pub agent: Option<String>,
     pub mode: String, // "append" | "replace"
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_chars: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +129,12 @@ impl EventHub {
     }
 }
 
+pub fn current_seq() -> u64 {
+    HUB.get()
+        .map(|hub| hub.seq.load(Ordering::SeqCst).saturating_sub(1))
+        .unwrap_or(0)
+}
+
 pub(crate) fn coalesce_delta(buffer: &mut Vec<StreamDelta>, incoming: StreamDelta) {
     if incoming.text.is_empty() && incoming.mode == "append" {
         return;
@@ -139,11 +147,16 @@ pub(crate) fn coalesce_delta(buffer: &mut Vec<StreamDelta>, incoming: StreamDelt
         {
             if incoming.mode == "append" && last.mode == "append" {
                 last.text.push_str(&incoming.text);
+                last.end_chars = match (last.end_chars, incoming.end_chars) {
+                    (Some(_), Some(end)) => Some(end),
+                    _ => None,
+                };
                 return;
             }
             if incoming.mode == "replace" {
                 last.mode = "replace".into();
                 last.text = incoming.text;
+                last.end_chars = None;
                 return;
             }
         }
@@ -159,6 +172,18 @@ pub fn emit_delta(
     mode: &str,
     text: impl Into<String>,
 ) {
+    emit_delta_with_end(conversation_id, item_id, role, agent, mode, text, None);
+}
+
+pub fn emit_delta_with_end(
+    conversation_id: impl Into<String>,
+    item_id: impl Into<String>,
+    role: impl Into<String>,
+    agent: Option<&str>,
+    mode: &str,
+    text: impl Into<String>,
+    end_chars: Option<u64>,
+) {
     let Some(hub) = HUB.get() else {
         return;
     };
@@ -169,6 +194,7 @@ pub fn emit_delta(
         agent: agent.map(|s| s.to_owned()),
         mode: mode.to_owned(),
         text: text.into(),
+        end_chars,
     };
     if delta.text.is_empty() && delta.mode == "append" {
         return;
@@ -258,6 +284,7 @@ mod tests {
                 agent: Some("codex".into()),
                 mode: "append".into(),
                 text: "你".into(),
+                end_chars: Some(1),
             },
         );
         coalesce_delta(
@@ -269,10 +296,72 @@ mod tests {
                 agent: Some("codex".into()),
                 mode: "append".into(),
                 text: "好".into(),
+                end_chars: Some(2),
             },
         );
         assert_eq!(buf.len(), 1);
         assert_eq!(buf[0].text, "你好");
+        assert_eq!(buf[0].end_chars, Some(2));
+    }
+
+    #[test]
+    fn coalescing_append_with_missing_end_chars_clears_end_chars() {
+        let mut buf = Vec::new();
+        coalesce_delta(
+            &mut buf,
+            StreamDelta {
+                conversation_id: "c1".into(),
+                item_id: "m1".into(),
+                role: "assistant".into(),
+                agent: Some("codex".into()),
+                mode: "append".into(),
+                text: "你".into(),
+                end_chars: Some(1),
+            },
+        );
+        coalesce_delta(
+            &mut buf,
+            StreamDelta {
+                conversation_id: "c1".into(),
+                item_id: "m1".into(),
+                role: "assistant".into(),
+                agent: Some("codex".into()),
+                mode: "append".into(),
+                text: "好".into(),
+                end_chars: None,
+            },
+        );
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].text, "你好");
+        assert_eq!(buf[0].end_chars, None);
+
+        let mut buf2 = Vec::new();
+        coalesce_delta(
+            &mut buf2,
+            StreamDelta {
+                conversation_id: "c1".into(),
+                item_id: "m1".into(),
+                role: "assistant".into(),
+                agent: Some("codex".into()),
+                mode: "append".into(),
+                text: "你".into(),
+                end_chars: None,
+            },
+        );
+        coalesce_delta(
+            &mut buf2,
+            StreamDelta {
+                conversation_id: "c1".into(),
+                item_id: "m1".into(),
+                role: "assistant".into(),
+                agent: Some("codex".into()),
+                mode: "append".into(),
+                text: "好".into(),
+                end_chars: Some(2),
+            },
+        );
+        assert_eq!(buf2.len(), 1);
+        assert_eq!(buf2[0].end_chars, None);
     }
 
     #[test]
@@ -287,6 +376,7 @@ mod tests {
                 agent: None,
                 mode: "append".into(),
                 text: "partial".into(),
+                end_chars: Some(7),
             },
         );
         coalesce_delta(
@@ -298,11 +388,13 @@ mod tests {
                 agent: None,
                 mode: "replace".into(),
                 text: "final".into(),
+                end_chars: None,
             },
         );
         assert_eq!(buf.len(), 1);
         assert_eq!(buf[0].mode, "replace");
         assert_eq!(buf[0].text, "final");
+        assert_eq!(buf[0].end_chars, None);
     }
 
     #[test]
@@ -317,6 +409,7 @@ mod tests {
                 agent: Some("gemini".into()),
                 mode: "append".into(),
                 text: "step 1".into(),
+                end_chars: Some(6),
             },
         );
         coalesce_delta(
@@ -328,6 +421,7 @@ mod tests {
                 agent: Some("gemini".into()),
                 mode: "append".into(),
                 text: "answer".into(),
+                end_chars: Some(6),
             },
         );
         assert_eq!(buf.len(), 2);

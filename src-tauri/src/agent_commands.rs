@@ -98,6 +98,7 @@ pub async fn agent_snapshot(
     session_id: Option<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let event_seq = crate::events::current_seq();
         let store=app.state::<Store>();
         let id=conversation(&store,&agent,group_id.as_deref(),project_id.as_deref(),session_id.as_deref())?;
         if id==crate::deepseek::PERSONAL && group_id.is_none() {
@@ -112,6 +113,7 @@ pub async fn agent_snapshot(
                 None,
             )?;
             snapshot["queued_messages"] = json!(crate::chat_queue::list(&store, &id)?);
+            snapshot["event_seq"] = json!(event_seq);
             return Ok(snapshot);
         }
         let mut snapshot=app.state::<crate::codex::Runtime>().snapshot(&store,&id)?;
@@ -168,6 +170,7 @@ pub async fn agent_snapshot(
             snapshot["delegated_tasks"] = json!(delegated_tasks);
             snapshot["delegation_active"] = json!(delegation_active);
         }
+        snapshot["event_seq"] = json!(event_seq);
         Ok(snapshot)
     }).await.map_err(|e|e.to_string())?
 }

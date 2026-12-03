@@ -924,14 +924,14 @@ export default function Workbench() {
   }, [key, scope.agent, isDraft, agentsLoaded, selectedExists, inAgent, privateSession?.id, inGroup, session?.id, inProject, projectSession?.id]);
 
   const realtimeRef = useRef<{
-    onStream: (deltas: StreamDelta[]) => void;
+    onStream: (deltas: StreamDelta[], seq?: number) => void;
     onSync: (batch: CoalescedSync) => void;
   }>({ onStream: () => {}, onSync: () => {} });
   realtimeRef.current = {
-    onStream: deltas => {
+    onStream: (deltas, seq) => {
       setSnapshot(prev => {
         if (pollingKey.current !== currentKey.current) return prev;
-        const next = applyStreamDeltas(prev, deltas);
+        const next = applyStreamDeltas(prev, deltas, seq);
         if (next !== prev && selection.kind === "personal") {
           setPrivatePreview(next.messages.filter(m => m.role === "user" || m.role === "assistant").at(-1)?.text ?? "");
         }
@@ -994,10 +994,24 @@ export default function Workbench() {
   useEffect(() => {
     if (!desktop) return;
     return subscribeRealtimeEvents({
-      onStream: deltas => realtimeRef.current.onStream(deltas),
+      onStream: (deltas, seq) => realtimeRef.current.onStream(deltas, seq),
       onSync: batch => realtimeRef.current.onSync(batch),
     });
   }, []);
+  useEffect(() => {
+    if (!desktop || !snapshot.needs_resync) return;
+    const cid = snapshot.conversation_id;
+    const timer = setTimeout(() => {
+      realtimeRef.current.onSync({
+        scopes: new Set(["snapshot"]),
+        conversationIds: cid ? new Set([cid]) : new Set(),
+        groupIds: new Set(),
+        agentIds: new Set(),
+        resyncAll: false,
+      });
+    }, 40);
+    return () => clearTimeout(timer);
+  }, [snapshot.needs_resync, snapshot.conversation_id]);
   async function refreshCurrent() {
     const selected = snapshotKey;
     const reqSeq = ++snapshotReqSeq.current;

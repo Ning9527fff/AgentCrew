@@ -584,7 +584,23 @@ fn save_message(
                 )
                 .map_err(|e| e.to_string())?;
         }
-        crate::events::emit_delta(&logical_cid, item_id, role, Some(agent_id), "append", text);
+        let end_chars: Option<u64> = connection
+            .query_row(
+                "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
+                params![conversation, item_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|v| u64::try_from(v).ok());
+        crate::events::emit_delta_with_end(
+            &logical_cid,
+            item_id,
+            role,
+            Some(agent_id),
+            "append",
+            text,
+            end_chars,
+        );
     } else {
         connection
             .execute(
