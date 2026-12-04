@@ -13,7 +13,7 @@
 [![Stack](https://img.shields.io/badge/built%20with-Tauri%202%20%C2%B7%20Rust%20%C2%B7%20React-0f172a?style=flat-square)](#本地开发与构建)
 [![License](https://img.shields.io/github/license/Sun-0102/AgentCrew?style=flat-square&color=10b981)](LICENSE)
 
-[下载安装](#下载安装与快速上手) · [界面与特性](#核心特性与界面一览) · [演示视频](#演示视频) · [支持的 Agent](#支持的-agent-与扩展性) · [本地开发](#本地开发与构建) · [文档导航](#文档导航)
+[下载安装](#下载安装与快速上手) · [Agent 接入教程](#agent-安装登录与接入教程) · [界面与特性](#核心特性与界面一览) · [演示视频](#演示视频) · [支持的 Agent](#支持的-agent-与扩展性) · [本地开发](#本地开发与构建) · [文档导航](#文档导航)
 
 <br />
 
@@ -125,9 +125,207 @@ AgentCrew 采用开放的 `ProviderAdapter` 适配器架构，不绑定单一厂
 
 ### 三步开始协作
 
-1. **接入本机 Agent**：首次启动自动发现本机已安装的 Codex / Claude Code / Gemini / DeepSeek；也可点左侧「接入」复制配对提示词自助接入。
+1. **接入本机 Agent**：先按下方[接入教程](#agent-安装登录与接入教程)安装并配置至少一个 Agent。启动 AgentCrew 后自动扫描，也可在「设置 → 成员与接入」中重新扫描。
 2. **关联本地项目**：在左侧「项目」添加本地仓库目录，或创建「群聊」并绑定目标项目工作区。
 3. **开始协作与审阅**：直接发送消息协商分工，或 `@成员` 并行执行；输入 `/` 附加本机技能；完成后在右侧抽屉查看 Git Diff、发起跨厂商复核，并按 `⌘U` / `Ctrl+U` 查看用量看板。
+
+---
+
+## Agent 安装、登录与接入教程
+
+### 先确认需要安装什么
+
+请使用 **AgentCrew 桌面版**。浏览器预览不支持扫描和执行本机 Agent。AgentCrew 不会自动安装下表中的组件，也不要求一次装齐；先接入一个即可。
+
+| Agent | 必需的本机组件 | 只安装桌面端是否够 |
+| --- | --- | --- |
+| [**Codex**](#1-接入-codex) | Codex CLI，或桌面应用内附带的 Codex 运行组件 | **有条件地够。** 内置组件必须能被 AgentCrew 找到，且能启动 App Server。 |
+| [**Claude Code**](#2-接入-claude-code) | Claude Code CLI，即 `claude` 命令 | **不够。** 当前扫描不查找 Claude 桌面端内置组件，请另行安装 CLI。 |
+| [**Gemini**](#3-接入-gemini) | Gemini CLI 和 Node.js，或支持 ACP 的 Antigravity CLI（`agy`） | **不能仅凭桌面端判断。** 必须能找到对应命令行组件。 |
+| [**DeepSeek**](#4-接入-deepseek-harness) | DeepSeek Harness 桌面端及其内置运行资源 | **需要 Harness 桌面端。** 普通聊天网页、API 账号或其他同名客户端不能替代。 |
+| [**自定义 API 成员**](#5-添加自定义-api-成员) | 可访问的 API 地址、凭证和模型 | 不需要本机 Agent 组件，按后文手动添加。 |
+
+本机组件的接入流程：
+
+```text
+安装组件 → 在原厂组件中登录或配置凭证 → AgentCrew 扫描 → 选择模型 → 发送测试消息
+```
+
+以下终端命令由你按需执行。macOS 使用「终端」，Windows 使用 PowerShell。组件必须安装在运行 AgentCrew 的同一台电脑、同一用户环境中；Windows 桌面版不会自动使用仅安装在 WSL 中的组件。
+
+### 1. 接入 Codex
+
+**方式 A：已经安装 Codex 桌面端**
+
+1. 打开 Codex 桌面端，完成登录，并确认能正常使用。
+2. 打开 AgentCrew，进入「设置 → 成员与接入」，点击「重新扫描本机组件」。
+3. 如果发现 Codex，按后文「验证连接」发送测试消息。
+4. 如果未发现，使用方式 B。桌面应用存在不代表其内置组件一定符合当前扫描路径。
+
+macOS 当前会检查 `/Applications` 和 `~/Applications` 下的 `Codex.app`、`ChatGPT.app` 中指定的 Codex 组件路径；Windows 会检查 `%LOCALAPPDATA%\OpenAI\Codex\bin` 下的组件目录。只有实际包含可用组件的安装才会被识别。
+
+**方式 B：安装 Codex CLI**
+
+1. 按 [Codex CLI 官方安装说明](https://developers.openai.com/codex/cli)安装对应系统的 CLI。
+2. 打开新终端，依次执行：
+
+   ```bash
+   codex --version
+   codex login
+   ```
+
+3. 按提示完成登录。先确认版本命令成功，再处理登录。
+4. 完全退出并重新打开 AgentCrew，然后重新扫描。
+
+AgentCrew 会启动本机 Codex App Server，并读取账号与模型信息。若只使用桌面端内置组件，终端没有 `codex` 命令并不直接表示接入失败；以扫描结果为准。
+
+### 2. 接入 Claude Code
+
+**只安装 Claude 桌面端不能满足当前扫描条件。请安装 Claude Code CLI。**
+
+1. 按 [Claude Code 官方安装说明](https://code.claude.com/docs/en/setup)安装 CLI。常用原生安装命令如下。
+
+   macOS：
+
+   ```bash
+   curl -fsSL https://claude.ai/install.sh | bash
+   ```
+
+   Windows PowerShell：
+
+   ```powershell
+   irm https://claude.ai/install.ps1 | iex
+   ```
+
+   Windows 的 Git Bash 等依赖与系统要求以官方安装说明为准。
+
+2. 安装结束后打开新终端，依次执行：
+
+   ```bash
+   claude --version
+   claude auth login
+   ```
+
+3. 按提示完成登录。可运行 `claude`，确认原厂 CLI 可以正常进入会话。
+4. 完全退出并重新打开 AgentCrew，在「设置 → 成员与接入」点击「重新扫描本机组件」。
+5. 选择 Claude Code，发送测试消息。
+
+AgentCrew 通过本机 `claude` CLI 执行任务。扫描阶段主要检查程序和版本，**不会验证登录凭证是否有效**；显示已连接后仍需验证实际发送。
+
+### 3. 接入 Gemini
+
+**方式 A：安装 Gemini CLI**
+
+1. 按 [Gemini CLI 官方安装说明](https://geminicli.com/docs/get-started/installation/)准备 Node.js 和 npm，并确认符合当前系统要求。
+2. 在终端依次执行：
+
+   ```bash
+   node --version
+   npm --version
+   npm install -g @google/gemini-cli
+   gemini --version
+   gemini
+   ```
+
+3. 在 Gemini CLI 中选择 Google 登录，并按浏览器提示完成认证。使用 API Key 或 Vertex AI 的用户，按[官方认证教程](https://geminicli.com/docs/get-started/authentication/)配置。
+4. 完全退出并重新打开 AgentCrew，在「设置 → 成员与接入」重新扫描。
+5. 选择 Gemini 和可用模型，发送测试消息。
+
+请使用持久安装的 CLI。仅通过一次性 `npx` 运行，不保证 AgentCrew 能找到包目录。扫描时需要找到 `@google/gemini-cli` 包和 Node.js，且组件能够完成 ACP 协议初始化。
+
+**方式 B：已经安装 Antigravity CLI（`agy`）**
+
+1. 在终端运行 `agy --version`，确认命令可用。
+2. 按该组件的原厂指引完成登录，确认安装支持 `agy acp`。
+3. 回到 AgentCrew 重新扫描，并发送测试消息。
+
+当前 Gemini 适配器会优先选择检测到的 `agy`，然后才查找 Gemini CLI。两者同时安装时，请注意实际使用的组件；只安装 Antigravity 图形界面并不保证 `agy` 可用。
+
+### 4. 接入 DeepSeek Harness
+
+1. 从 [DeepSeek 官网](https://www.deepseek.com/download/)获取 **DeepSeek Harness 桌面端**。产品与平台说明见[官方桌面端文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md)。
+2. 正常安装完整应用。macOS 建议放在 `/Applications` 或 `~/Applications`；Windows 使用安装程序安装，扫描会读取 Harness 的卸载注册信息来定位安装目录。
+3. 打开 Harness，按其界面完成登录或配置模型服务凭证，并确认在 Harness 中可以发送消息。
+4. 打开 AgentCrew，在「设置 → 成员与接入」重新扫描。
+5. 选择 DeepSeek 和可用模型，发送测试消息。
+
+AgentCrew 使用 Harness 桌面端中的运行组件和内置模型目录。应用必须包含适配器所需的 `app.asar` 和内部 Host CLI；安装布局不同的第三方封装不保证兼容。仅安装独立 `dsh` 命令不满足当前桌面组件扫描条件。
+
+扫描阶段不会验证模型服务凭证是否有效。若显示已连接但发送失败，请先回到 Harness 检查认证、模型权限和额度。
+
+### 5. 添加自定义 API 成员
+
+只有模型服务 API、没有上述本机组件时，可使用此方式。API 成员不会被自动扫描发现。
+
+1. 打开「设置 → 成员与接入 → 手动添加 Agent」，选择「通过 API 添加」。
+2. 填写成员信息，选择与服务一致的协议（OpenAI 兼容或 Anthropic）。
+3. 填写服务提供方给出的 Base URL 和 API Key。Base URL 不应包含具体请求路径，如 `/chat/completions`；以服务方的兼容接口说明为准。
+4. 点击「测试连接并拉取模型」，选择要使用的模型并保存。
+5. 在成员会话中发送测试消息。
+
+「本机组件配对」用于为已支持的本机组件生成 10 分钟一次性配对码，方便同机 Agent 自助核验或同一厂商多实例接入；它不会替你安装组件，也不能把未适配的任意软件直接变成可执行成员。
+
+### 验证连接
+
+1. 在成员列表中确认目标 Agent 已接入。
+2. 打开它的独立会话，选择可用模型。
+3. 发送：`请只回复“连接成功”，不要调用工具或修改文件。`
+4. 收到正常回复后，再关联项目或加入群聊。测试消息会按对应服务的规则消耗额度。
+
+**“已连接”表示通过了当前组件检查，不保证认证、模型权限或额度始终有效。** Codex 和 Gemini 会读取认证相关信息；Claude Code 和 DeepSeek Harness 的扫描不会实际验证凭证有效性。
+
+### 扫描何时发生
+
+| 时机 | 行为 |
+| --- | --- |
+| 启动 AgentCrew 桌面版 | 自动扫描，接入新发现的组件；不自动恢复已停用或移除的成员。 |
+| 打开设置 | 自动扫描，并可能重新启用已停用或移除的内置成员。 |
+| 点击「重新扫描本机组件」或「自动检测并连接」 | 再次扫描，并可能重新启用这些成员。 |
+
+扫描会更新成员记录，并可能启动组件进程，不是纯文件搜索。DeepSeek 有任务执行时会跳过本次探测并保留现有状态。
+
+### 未发现组件或连接失败怎么办
+
+| 现象 | 检查与处理 |
+| --- | --- |
+| 版本命令提示找不到命令 | 先完成安装，打开新终端重试。检查可执行文件所在目录是否加入 `PATH`。 |
+| 终端可运行，但 AgentCrew 未发现 | 完全退出 AgentCrew 后重新打开。桌面应用的环境变量可能与终端不同；确认组件位于支持的目录，或其目录已加入 AgentCrew 进程可见的 `PATH`。 |
+| Codex 桌面端可用，但扫描失败 | 内置组件可能不在支持的路径中，或无法启动 App Server；按上文安装独立 Codex CLI 后重试。 |
+| Claude 桌面端可用，但未发现 Claude Code | 安装独立 Claude Code CLI，确认 `claude --version` 成功。 |
+| Gemini 提示缺少 Node.js、版本不一致或初始化失败 | 检查 Node.js 与 Gemini CLI 安装，先确保 `gemini --version` 和 `gemini` 正常；若存在 `agy`，检查是否优先选中了它。 |
+| DeepSeek 提示缺少资源或布局不支持 | 检查是否为完整 Harness 桌面安装。不要只移动其中的可执行文件。 |
+| 提示需要登录 | 在对应原厂组件中完成认证，再重新扫描。 |
+| 已连接，但发送时认证失败或额度不足 | 先在原厂组件中检查账号、凭证、模型权限和额度；扫描成功不代表这些检查已通过。 |
+| API 测试失败或没有模型 | 检查协议、Base URL、凭证、网络和服务端模型列表接口。 |
+
+**查找 CLI 路径**（仅查看安装位置，不执行任务）：
+
+macOS：
+
+```bash
+command -v codex
+command -v claude
+command -v gemini
+command -v node
+command -v agy
+```
+
+Windows PowerShell：
+
+```powershell
+Get-Command codex, claude, gemini, node, agy -ErrorAction SilentlyContinue | Select-Object Name, Source
+```
+
+只需检查你要使用的组件。未安装其他 Agent 时，相应命令无输出是正常的。
+
+**自定义安装目录：** 扫描检查 `PATH` 和各适配器支持的常见目录，不搜索整个磁盘。当前还支持以下路径覆盖：
+
+| 环境变量 | 应填写什么 |
+| --- | --- |
+| `AI_GENT_GEMINI_PACKAGE` | `@google/gemini-cli` 包根目录，其中应包含 `package.json`；不是 `gemini` 命令文件。 |
+| `AI_GENT_DSH_DESKTOP` | Harness 桌面端可执行文件的绝对路径；不是安装文件夹，也不是安装包。 |
+
+环境变量必须对 **AgentCrew 进程**可见，修改后需完全退出并重新启动应用。在一个终端中临时设置变量，不会改变已运行的 AgentCrew，也不保证从 Dock 或开始菜单启动的应用会继承它。Gemini 的包路径覆盖不会替代 Node.js 的安装要求。
 
 ---
 
