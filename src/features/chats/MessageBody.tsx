@@ -200,6 +200,7 @@ function LocalFileImage({
 interface DispatchItem {
   to: string;
   instruction: string;
+  mode?: string;
   return_to_sender?: boolean;
 }
 
@@ -270,25 +271,69 @@ function parseDispatchItems(raw: string): DispatchItem[] | null {
   return items.length > 0 ? items : null;
 }
 
-function DispatchCards({ raw }: { raw: string }) {
+function firstInstructionLine(instruction: string): string {
+  const lines = instruction.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return lines[0] ?? instruction.trim();
+}
+
+function DispatchCardItem({ item, label }: { item: DispatchItem; label: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const firstLine = firstInstructionLine(item.instruction);
+  const isReadOnly = item.mode?.trim().toLowerCase() === "read_only";
+
+  return (
+    <div className={`message-dispatch-card${expanded ? " is-expanded" : ""}`}>
+      <div className="message-dispatch-head">
+        <span className="message-mention">@{label}</span>
+        <span className="message-dispatch-badge">派发任务</span>
+        {isReadOnly && <span className="message-dispatch-mode">只读</span>}
+        {item.return_to_sender !== false && <span className="message-dispatch-return">完成后回传验收</span>}
+        <button
+          type="button"
+          className="message-dispatch-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(value => !value)}
+        >
+          {expanded ? "收起" : "展开"}
+        </button>
+      </div>
+      <div
+        className={`message-dispatch-body${expanded ? "" : " is-collapsed"}`}
+        title={expanded ? undefined : item.instruction}
+      >
+        {expanded ? item.instruction : firstLine}
+      </div>
+    </div>
+  );
+}
+
+function DispatchCards({ raw, compact = false }: { raw: string; compact?: boolean }) {
   const registry = useAgents();
   const items = parseDispatchItems(raw);
   if (!items) {
     return <div className="message-dispatch-card message-dispatch-pending">正在整理派发指令…</div>;
   }
-  return <div className="message-dispatch-list">{items.map((item, index) => {
+  const resolved = items.map(item => {
     const targetKey = item.to.trim().replace(/^@/, "").toLowerCase();
     const agent = registry.find(a => a.id.toLowerCase() === targetKey || a.name.toLowerCase() === targetKey);
     const label = agent ? agent.name : item.to.trim().replace(/^@/, "");
-    return <div className="message-dispatch-card" key={`${targetKey}-${index}`}>
-      <div className="message-dispatch-head">
-        <span className="message-mention">@{label}</span>
-        <span className="message-dispatch-badge">派发任务</span>
-        {item.return_to_sender !== false && <span className="message-dispatch-return">完成后回传验收</span>}
+    return { item, targetKey, label };
+  });
+  if (compact) {
+    const uniqueLabels = [...new Set(resolved.map(entry => `@${entry.label}`))];
+    return (
+      <div className="message-dispatch-compact">
+        → 已委派给 {uniqueLabels.join("、")}
       </div>
-      <div className="message-dispatch-body">{item.instruction}</div>
-    </div>;
-  })}</div>;
+    );
+  }
+  return (
+    <div className="message-dispatch-list">
+      {resolved.map(({ item, targetKey, label }, index) => (
+        <DispatchCardItem key={`${targetKey}-${index}`} item={item} label={label} />
+      ))}
+    </div>
+  );
 }
 
 function CodexFileCitationCard({
@@ -455,6 +500,7 @@ export default memo(function MessageBody({
   text,
   members,
   plainUser = false,
+  hideDispatch = false,
   onOpenFile,
   workspacePath,
   onNotify,
@@ -462,6 +508,7 @@ export default memo(function MessageBody({
   text: string;
   members?: string[];
   plainUser?: boolean;
+  hideDispatch?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   workspacePath?: string;
   onNotify?: (message: string) => void;
@@ -533,7 +580,7 @@ export default memo(function MessageBody({
           const classes = className.split(/\s+/).filter(Boolean);
           if (classes.includes("language-agentcrew-dispatch")) {
             const raw = extractPlainText(child.props.children);
-            return <DispatchCards raw={raw} />;
+            return <DispatchCards raw={raw} compact={hideDispatch} />;
           }
           const langClass = classes.find(token => token.startsWith("language-"));
           const language = langClass ? langClass.slice("language-".length) : undefined;
@@ -588,7 +635,7 @@ export default memo(function MessageBody({
         return src ? <PreviewImage {...props} src={src} alt={alt} /> : <span>{alt ?? "图片不可用"}</span>;
       },
     }),
-    [onOpenFile, workspacePath, onNotify],
+    [hideDispatch, onOpenFile, workspacePath, onNotify],
   );
   if (plainUser && userBlocks) {
     return (

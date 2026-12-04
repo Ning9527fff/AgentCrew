@@ -11,7 +11,7 @@ import TurnDiffCard from "./TurnDiffCard";
 import TurnDiffDrawer, { type FilePreviewTarget, type TurnDiffOption } from "./TurnDiffDrawer";
 import TurnTimeline from "./TurnTimeline";
 import { buildTimelineTurns } from "./turn-timeline";
-import { replyBlocks } from "./activity";
+import { isDelegationReceipt, parseDelegationReceipt, replyBlocks, timestamp, type ReplyBlock } from "./activity";
 import ProjectAgentPicker from "./ProjectAgentPicker";
 import ModelConfigPopover from "./ModelConfigPopover";
 import ContextMeter from "./ContextMeter";
@@ -83,6 +83,68 @@ function MessageCopyButton({ text, onNotify }: { text: string; onNotify: (messag
       <Icon name={copied ? "check" : "copy"} size={14} />
     </button>
   );
+}
+
+function DelegationReceiptRow({
+  text,
+  members,
+  onOpenFile,
+  workspacePath,
+  onNotify,
+}: {
+  text: string;
+  members?: string[];
+  onOpenFile?: (path: string, line?: number) => void;
+  workspacePath?: string;
+  onNotify?: (message: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const parsed = useMemo(() => parseDelegationReceipt(text), [text]);
+  const summaryText = useMemo(() => {
+    if (parsed.items.length === 0) return "↩ 子任务结果已回传";
+    if (parsed.items.length === 1) {
+      const item = parsed.items[0];
+      return `↩ ${agentName(item.agent)} 已回传子任务结果 · ${item.statusLabel}`;
+    }
+    const allSameStatus = parsed.items.every(item => item.statusLabel === parsed.items[0].statusLabel);
+    if (allSameStatus) {
+      const names = parsed.items.map(item => agentName(item.agent)).join("、");
+      return `↩ ${names} 已回传 ${parsed.items.length} 项子任务结果 · ${parsed.items[0].statusLabel}`;
+    }
+    const details = parsed.items.map(item => `${agentName(item.agent)}（${item.statusLabel}）`).join("、");
+    return `↩ ${details} 已回传子任务结果`;
+  }, [parsed.items]);
+
+  return (
+    <div className={`delegation-receipt-row${expanded ? " is-expanded" : ""}`}>
+      <button
+        type="button"
+        className="delegation-receipt-trigger"
+        aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}
+      >
+        <span className="delegation-receipt-summary">{summaryText}</span>
+        <span className="delegation-receipt-sep" aria-hidden="true">·</span>
+        <span className="delegation-receipt-toggle">{expanded ? "收起" : "展开"}</span>
+      </button>
+      {expanded && (
+        <div className="delegation-receipt-body">
+          <MessageBody
+            text={parsed.body}
+            members={members}
+            onOpenFile={onOpenFile}
+            workspacePath={workspacePath}
+            onNotify={onNotify}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function matchesDelegatedParent(block: ReplyBlock, parentMessageId: string | null | undefined): boolean {
+  if (!parentMessageId) return false;
+  return block.id === parentMessageId || block.messageIds.includes(parentMessageId);
 }
 
 const USER_BUBBLE_COLLAPSED_HEIGHT = 160;
@@ -688,6 +750,7 @@ export default function ChatStage(p: Props) {
         text: "",
         created_at: last.created_at,
         activity: [],
+        messageIds: [],
         startedAt: last.created_at,
         endedAt: null,
         active: true,
@@ -1113,12 +1176,39 @@ export default function ChatStage(p: Props) {
       >
         {!hasMessages && <div className="conversation-welcome"><div className={`welcome-mark ${group ? "group-mark" : ""}`}>{group ? <Icon name="group" size={37} /> : <Icon name="spark" size={37} />}</div><h2>{p.isDraft || p.session ? "一个需求，一段新对话" : group ? "围绕一个目标，一起讨论。" : "今天，想一起完成什么？"}</h2><p>{p.isDraft ? "直接输入你的需求，发送首条消息后将自动创建并命名会话。" : p.session ? p.session.archived ? "这个会话已归档，恢复后可继续讨论。" : "告诉成员这次要完成什么。这个会话从空上下文开始。" : group ? "直接发消息，成员会一起协调分工；@ 谁就只交给谁。" : `讨论一个想法，写一段代码，或把手头的事情交给 ${agentName(agent)}。`}</p><div className="prompt-suggestions">{(group ? ["一起梳理这个需求", "帮我检查一下方案"] : ["帮我理清一个想法", "一起开始一个新任务", "帮我检查一段代码"]).map(prompt => <button disabled={!!p.session?.archived} key={prompt} onClick={() => { setText(prompt); input.current?.focus(); }}>{prompt}<Icon name="right" size={14} /></button>)}</div></div>}
         {visibleMessages.map(message => {
-          const attachedTasks = !group ? (snapshot.delegated_tasks ?? []).filter(dt => dt.parent_message_id === message.id) : [];
           const isUser = message.role === "user";
+          if (isDelegationReceipt(message)) {
+            return (
+              <div
+                key={message.id}
+                className={`message-group-block${flashingTurnId === message.id ? " is-turn-flash" : ""}`}
+                data-turn-id={message.id}
+              >
+                <DelegationReceiptRow
+                  text={message.text}
+                  members={members}
+                  onOpenFile={openFilePreview}
+                  workspacePath={project?.primary_root ?? snapshot.session?.workspace_path}
+                  onNotify={notify}
+                />
+              </div>
+            );
+          }
+          const attachedTasks = !group
+            ? (snapshot.delegated_tasks ?? []).filter(dt => matchesDelegatedParent(message, dt.parent_message_id))
+            : [];
           const showAssistantAvatar = !isUser && !!group;
           const isSingleChat = !group;
           const bodyNode = message.text ? (
-            <MessageBody text={message.text.trimEnd()} members={members} plainUser={isUser} onOpenFile={openFilePreview} workspacePath={project?.primary_root ?? snapshot.session?.workspace_path} onNotify={notify} />
+            <MessageBody
+              text={message.text.trimEnd()}
+              members={members}
+              plainUser={isUser}
+              hideDispatch={isSingleChat && attachedTasks.length > 0}
+              onOpenFile={openFilePreview}
+              workspacePath={project?.primary_root ?? snapshot.session?.workspace_path}
+              onNotify={notify}
+            />
           ) : null;
           const actionButtons = (
             <div className="message-actions">
@@ -1151,11 +1241,19 @@ export default function ChatStage(p: Props) {
                   )}
                 </div>
               </article>
-              {attachedTasks.length > 0 && <div className="delegated-task-list">{attachedTasks.map(dt => <DelegatedTaskCard key={dt.id} task={dt} />)}</div>}
+              {attachedTasks.length > 0 && <div className={`delegated-task-list${isSingleChat ? " is-minimal" : ""}`}>{attachedTasks.map(dt => <DelegatedTaskCard key={dt.id} task={dt} />)}</div>}
             </div>
           );
         })}
-        {!group && (snapshot.delegated_tasks ?? []).filter(dt => !visibleMessages.some(m => m.id === dt.parent_message_id)).map(dt => <div key={dt.id} className="delegated-task-list"><DelegatedTaskCard task={dt} /></div>)}
+        {!group &&
+          (snapshot.delegated_tasks ?? [])
+            .filter(dt => !visibleMessages.some(m => matchesDelegatedParent(m, dt.parent_message_id)))
+            .sort((a, b) => timestamp(a.created_at) - timestamp(b.created_at))
+            .map(dt => (
+              <div key={dt.id} className="delegated-task-list is-minimal">
+                <DelegatedTaskCard task={dt} />
+              </div>
+            ))}
       </div>
       {!following && hasMessages && (
         <button type="button" className="scroll-bottom-btn" onClick={scrollToBottom} aria-label="滚动到最新消息">

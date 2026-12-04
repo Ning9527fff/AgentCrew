@@ -4,11 +4,59 @@ import type { TurnDiffFile, TurnDiffSummary } from "../git/api";
 
 export interface ReplyBlock extends Message {
   activity: Message[];
+  messageIds: string[];
   startedAt: string | null;
   endedAt: string | null;
   outcome?: string;
   active: boolean;
   turnDiff?: TurnDiffSummary;
+}
+
+export const DELEGATION_RECEIPT_PREFIX = "【委派子任务回执】";
+
+const RECEIPT_STATUS_LABELS: Record<string, string> = {
+  completed: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+  interrupted: "已中断",
+  interrupted_unknown: "已中断",
+};
+
+export interface DelegationReceiptItem {
+  agent: string;
+  status: string;
+  statusLabel: string;
+}
+
+export interface ParsedDelegationReceipt {
+  items: DelegationReceiptItem[];
+  body: string;
+}
+
+export function isDelegationReceipt(message: Pick<Message, "role" | "text">): boolean {
+  return message.role === "user" && message.text.trimStart().startsWith(DELEGATION_RECEIPT_PREFIX);
+}
+
+export function parseDelegationReceipt(text: string): ParsedDelegationReceipt {
+  const items: DelegationReceiptItem[] = [];
+  const headerRe = /^###\s*子任务（委派给\s+(.+?)\s*·\s*状态：([^）]+)）/gm;
+  let match: RegExpExecArray | null;
+  while ((match = headerRe.exec(text)) !== null) {
+    const agent = match[1].trim();
+    const status = match[2].trim();
+    items.push({
+      agent,
+      status,
+      statusLabel: RECEIPT_STATUS_LABELS[status] ?? status,
+    });
+  }
+  const firstHeading = text.search(/^###\s*子任务/m);
+  const body = firstHeading >= 0 ? text.slice(firstHeading).trim() : text.trim();
+  return { items, body };
+}
+
+function pushMessageId(ids: string[], id: string) {
+  if (id && !ids.includes(id)) ids.push(id);
 }
 
 // SQLite timestamps without an offset are UTC.
@@ -44,6 +92,7 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
         agent,
         text: "",
         activity: assignment ? [assignment] : [],
+        messageIds: assignment ? [message.id, assignment.id] : [message.id],
         startedAt: message.created_at,
         endedAt: null,
         active: false,
@@ -98,15 +147,17 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
             steeredBlocks.add(previousTurn);
           }
         }
-        blocks.push({ ...message, activity: [], startedAt: null, endedAt: null, active: false });
+        blocks.push({ ...message, activity: [], messageIds: [message.id], startedAt: null, endedAt: null, active: false });
         if (steeredAgent) {
+          const continuationId = `${message.id}:reply`;
           const continuation: ReplyBlock = {
-            id: `${message.id}:reply`,
+            id: continuationId,
             role: "assistant",
             agent: steeredAgent,
             text: "",
             created_at: message.created_at,
             activity: [],
+            messageIds: [continuationId],
             startedAt: message.created_at,
             endedAt: null,
             active: false,
@@ -129,6 +180,7 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
     const turn = turns.get(agent);
     if (turn) {
       turn.activity.push(message);
+      pushMessageId(turn.messageIds, message.id);
       continue;
     }
     if (!current || current.agent !== agent) {
@@ -140,6 +192,7 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
         agent,
         text: "",
         activity: assignment ? [assignment] : [],
+        messageIds: assignment ? [message.id, assignment.id] : [message.id],
         startedAt: startedAt ?? message.created_at,
         endedAt: null,
         active: false,
@@ -148,6 +201,7 @@ export function replyBlocks(snapshot: Snapshot, fallbackAgent: string): ReplyBlo
       latest.set(agent, current);
     }
     current.activity.push(message);
+    pushMessageId(current.messageIds, message.id);
   }
 
   for (const block of blocks) {

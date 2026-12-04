@@ -1,4 +1,4 @@
-import type { ReplyBlock } from "./activity";
+import { isDelegationReceipt, parseDelegationReceipt, type ReplyBlock } from "./activity";
 import { formatReplyPreview } from "./replyPreview";
 
 export interface TimelineTurn {
@@ -39,8 +39,25 @@ export function buildTimelineTurns(
 
   for (const block of blocks) {
     if (block.role === "user") {
-      const promptSource = stripLeadingQuoteLines(block.text || "");
-      const prompt = formatReplyPreview(promptSource, 120) || "（空消息）";
+      let prompt: string;
+      if (isDelegationReceipt(block)) {
+        const parsed = parseDelegationReceipt(block.text || "");
+        if (parsed.items.length === 1) {
+          const item = parsed.items[0];
+          const name = resolveAgentName ? resolveAgentName(item.agent) : item.agent;
+          prompt = `↩ ${name} 回传子任务结果 · ${item.statusLabel}`;
+        } else if (parsed.items.length > 1) {
+          const names = parsed.items
+            .map(item => (resolveAgentName ? resolveAgentName(item.agent) : item.agent))
+            .join("、");
+          prompt = `↩ ${names} 回传 ${parsed.items.length} 项子任务结果`;
+        } else {
+          prompt = "↩ 子任务结果已回传";
+        }
+      } else {
+        const promptSource = stripLeadingQuoteLines(block.text || "");
+        prompt = formatReplyPreview(promptSource, 120) || "（空消息）";
+      }
       current = {
         id: block.id,
         index: turns.length + 1,

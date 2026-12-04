@@ -956,12 +956,34 @@
   background: #0f172a;
   border-color: #3730a3;
 }
+:root[data-theme="dark"] .message-dispatch-mode {
+  background: #134e4a;
+  color: #5eead4;
+}
 :root[data-theme="dark"] .message-dispatch-return {
   background: #1e1b4b;
   color: #a5b4fc;
 }
+:root[data-theme="dark"] .message-dispatch-toggle {
+  color: #a5b4fc;
+}
+:root[data-theme="dark"] .message-dispatch-toggle:hover {
+  background: #1e1b4b;
+}
 :root[data-theme="dark"] .message-dispatch-body {
   color: #e2e8f0;
+}
+:root[data-theme="dark"] .message-dispatch-body.is-collapsed {
+  color: #94a3b8;
+}
+:root[data-theme="dark"] .delegation-receipt-trigger:hover {
+  background: #1e293b;
+  border-color: #334155;
+  color: #e2e8f0;
+}
+:root[data-theme="dark"] .delegation-receipt-body {
+  background: #0f172a;
+  border-color: #334155;
 }
 :root[data-theme="dark"] .message-file-citation-card {
   background: #0f172a;
