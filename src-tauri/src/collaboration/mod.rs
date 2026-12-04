@@ -785,6 +785,9 @@ fn enqueue_group_user_message(
     {
         return Err("正在停止，请等待进程清理完成后发送。".into());
     }
+    let named = named_mentions(store, group, text)?;
+    let group_members = store.group(group)?.members;
+    let is_broadcast = named.is_empty() || recipients.len() >= group_members.len();
     let id = continuing
         .map(|task| task.id.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -792,9 +795,9 @@ fn enqueue_group_user_message(
     let mut connection = store.connect()?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     if continuing.is_none() {
-        tx.execute("INSERT INTO group_tasks(id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,pending_prompt,max_turns,workspace_path) VALUES(?1,?2,?3,'running',?4,?5,?6,'',0,?7)", params![id,group,text,recipients[0],codex_model,deepseek_model,root]).map_err(|e|e.to_string())?;
+        tx.execute("INSERT INTO group_tasks(id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,pending_prompt,max_turns,workspace_path) VALUES(?1,?2,?3,'running',?4,?5,?6,'',?7,?8)", params![id,group,text,recipients[0],codex_model,deepseek_model,dispatch::DEFAULT_DISCUSSION_ROUNDS,root]).map_err(|e|e.to_string())?;
     }
-    for agent in &store.group(group)?.members {
+    for agent in &group_members {
         tx.execute(
             "INSERT INTO group_task_members(task_id,agent,model) VALUES(?1,?2,?3) ON CONFLICT(task_id,agent) DO UPDATE SET model=CASE WHEN excluded.model!='' THEN excluded.model ELSE model END",
             params![id, agent,models.get(agent).map(String::as_str).unwrap_or("")],
@@ -804,18 +807,55 @@ fn enqueue_group_user_message(
     let mut cancelled_total: usize = 0;
     let mut cancelled_agents: Vec<String> = Vec::new();
     if continuing.is_some() {
-        for recipient in &recipients {
-            let cancelled = tx
-                .execute(
-                    "UPDATE group_task_inputs SET status='cancelled'
-                     WHERE task_id=?1 AND target_agent=?2 AND status='queued'
-                       AND source_agent!='user' AND resume_input_id IS NULL",
-                    params![id, recipient],
-                )
-                .map_err(|e| e.to_string())?;
-            if cancelled > 0 {
-                cancelled_total += cancelled;
-                cancelled_agents.push(recipient.clone());
+        if is_broadcast {
+            tx.execute(
+                "UPDATE group_tasks SET generation=generation+1, max_turns=?2 WHERE id=?1",
+                params![id, dispatch::DEFAULT_DISCUSSION_ROUNDS],
+            )
+            .map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT target_agent, COUNT(*)
+                         FROM group_task_inputs
+                         WHERE task_id=?1 AND status IN ('queued','selected') AND source_agent!='user'
+                         GROUP BY target_agent
+                         ORDER BY target_agent",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([&id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+                    })
+                    .map_err(|e| e.to_string())?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                for (agent, count) in rows {
+                    cancelled_total += count;
+                    cancelled_agents.push(agent);
+                }
+            }
+            // Cancel all queued/selected inputs (including receipts and any stale queued items).
+            tx.execute(
+                "UPDATE group_task_inputs SET status='cancelled'
+                 WHERE task_id=?1 AND status IN ('queued','selected')",
+                [&id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            for recipient in &recipients {
+                let cancelled = tx
+                    .execute(
+                        "UPDATE group_task_inputs SET status='cancelled'
+                         WHERE task_id=?1 AND target_agent=?2 AND status='queued'
+                           AND source_agent!='user' AND resume_input_id IS NULL",
+                        params![id, recipient],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if cancelled > 0 {
+                    cancelled_total += cancelled;
+                    cancelled_agents.push(recipient.clone());
+                }
             }
         }
     }
@@ -958,7 +998,8 @@ fn prepare_input(store: &Store, current: &Task) -> Result<bool, String> {
         };
         format!("本轮处理用户消息 {message}，你是 {}。{routing}这是用户亲自补充的指令；如与原目标或其他 Agent 的提议冲突，以用户的新消息为准。\n\n{text}",current.current_agent)
     } else {
-        let base = decode_dispatch_return_to(&text).1.to_string();
+        let stripped = dispatch::decode_closing_turn(&text).1;
+        let base = decode_dispatch_return_to(stripped).1.to_string();
         if let Some(resume_id) = resume_input_id {
             let latest_user_interjection: Option<(String, String)> = tx
                 .query_row(
@@ -1095,11 +1136,32 @@ fn finalize_if_quiescent(store: &Store, id: &str) -> Result<bool, String> {
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let next_status = if failed { "blocked" } else { "idle" };
-    let reason = if failed {
-        "有成员执行未完成，请查看各成员状态和执行记录。"
+    let closed_cleanly: bool = if failed {
+        false
     } else {
-        "本轮已回复，正在等待新消息。"
+        tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM group_task_inputs
+                 WHERE task_id=?1
+                   AND generation=(SELECT generation FROM group_tasks WHERE id=?1)
+                   AND status='delivered'
+                   AND message_id LIKE 'closing:%'
+                   AND id>COALESCE((SELECT MAX(id) FROM group_task_inputs WHERE task_id=?1 AND generation=(SELECT generation FROM group_tasks WHERE id=?1) AND source_agent='user' AND status!='cancelled'),0)
+             )",
+            [id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    };
+    let (next_status, reason) = if failed {
+        (
+            "blocked",
+            "有成员执行未完成，请查看各成员状态和执行记录。",
+        )
+    } else if closed_cleanly {
+        ("completed", "已完成收口总结。")
+    } else {
+        ("idle", "本轮已回复，正在等待新消息。")
     };
     let changed = tx
         .execute(

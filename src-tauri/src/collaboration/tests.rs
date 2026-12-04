@@ -37,7 +37,7 @@ fn fixture() -> (tempfile::TempDir, Store, String) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("test.sqlite")).unwrap();
     let group = store.create_group_in("parallel",vec!["codex".into(),"deepseek".into()],None,&dir.path().join("groups")).unwrap();
-    store.connect().unwrap().execute("INSERT INTO group_tasks(id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,pending_prompt) VALUES('task',?1,'parallel','running','codex','model','model','')",[&group.id]).unwrap();
+    store.connect().unwrap().execute("INSERT INTO group_tasks(id,conversation_id,objective,status,current_agent,codex_model,deepseek_model,pending_prompt,max_turns) VALUES('task',?1,'parallel','running','codex','model','model','',?2)",params![&group.id, dispatch::DEFAULT_DISCUSSION_ROUNDS]).unwrap();
     for agent in ["codex","deepseek"] {
         store.connect().unwrap().execute("INSERT INTO group_task_members(task_id,agent) VALUES('task',?1)",[agent]).unwrap();
         enqueue(&store,agent,"first");
@@ -367,7 +367,7 @@ fn structured_dispatch_routes_to_worker_and_returns_to_lead() {
 }
 
 #[test]
-fn structured_dispatch_pauses_at_hop_limit() {
+fn structured_dispatch_enters_closing_turn_at_round_budget_and_completes() {
     let (_dir, store, group) = fixture();
     store.connect().unwrap().execute("DELETE FROM group_task_inputs", []).unwrap();
     store.connect().unwrap().execute("UPDATE group_task_members SET model='model'", []).unwrap();
@@ -376,38 +376,57 @@ fn structured_dispatch_pauses_at_hop_limit() {
     let providers = Providers::default();
     assert!(providers.tick(&store));
 
-    assert_eq!(dispatch::MAX_DISPATCH_HOPS, 200);
-    // Run 2 real hops (1 round trip), then seed remaining hops up to MAX_DISPATCH_HOPS to verify limit enforcement fast.
+    assert_eq!(dispatch::DEFAULT_DISCUSSION_ROUNDS, 5);
+    assert_eq!(dispatch::DEFAULT_EXECUTION_ROUNDS, 10);
+    // Run 1 real round trip, then seed remaining rounds up to DEFAULT_DISCUSSION_ROUNDS to verify budget enforcement.
     providers.finish(
         &store,
         &group,
         "deepseek",
-        "```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"继续修改\",\"return_to_sender\":true}\n```",
+        "```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"继续讨论\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```",
     );
     assert!(providers.tick(&store));
     assert!(providers.tick(&store));
-    providers.finish(&store, &group, "codex", "改好了。");
+    providers.finish(&store, &group, "codex", "讨论完第一轮。");
     assert!(providers.tick(&store));
     {
         let conn = store.connect().unwrap();
-        for i in 3..=dispatch::MAX_DISPATCH_HOPS {
+        for i in 2..=dispatch::DEFAULT_DISCUSSION_ROUNDS {
             conn.execute(
                 "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation)
-                 VALUES('task',?1,'codex','model','seed','deepseek','completed',(SELECT generation FROM group_tasks WHERE id='task'))",
-                [format!("seed-hop-{i}")],
+                 VALUES('task',?1,'codex','model','seed','deepseek','delivered',(SELECT generation FROM group_tasks WHERE id='task'))",
+                [format!("seed-round-{i}")],
             )
             .unwrap();
         }
     }
-    // Exceeding MAX_DISPATCH_HOPS should pause the task instead of dispatching forever.
+    // Exceeding round budget should inject a closing turn instead of dispatching or pausing.
     providers.finish(
         &store,
         &group,
         "deepseek",
-        "```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"再改一次\",\"return_to_sender\":true}\n```",
+        "```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"再讨论一次\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```",
     );
-    providers.tick(&store);
-    assert_eq!(task(&store, "task").unwrap().status, "paused");
+    assert!(providers.tick(&store));
+    let closing_member = member_task(&store, "task", "deepseek").unwrap();
+    assert!(
+        closing_member
+            .pending_source_message
+            .as_deref()
+            .is_some_and(|id| id.starts_with("closing:")),
+        "budget exhaustion must enqueue a closing turn"
+    );
+    assert!(closing_member.pending_prompt.contains("【收口轮】"));
+
+    // Even if the model outputs a dispatch block during the closing turn, dispatch must reject it and complete the task.
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        "最终结论：采用方案 A。\n```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"再确认一次\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```",
+    );
+    assert!(!providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "completed");
     assert_eq!(latest(&store, &group).unwrap().unwrap().queued_count, 0);
 }
 
@@ -1128,10 +1147,11 @@ fn continuation_prompt_uses_live_provider_thread_and_incremental_group_messages(
 }
 
 #[test]
-fn plain_mention_handoff_pauses_without_enqueueing_after_three_repeats() {
+fn plain_mention_handoff_enters_closing_without_enqueueing_after_repeats() {
     let (_dir, store, group) = fixture();
     let conn = store.connect().unwrap();
     conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+    conn.execute("UPDATE group_task_members SET model='model'", []).unwrap();
     let repeated = "@DeepSeek 请帮我继续确认这个方案";
     for idx in 1..=3 {
         conn.execute(
@@ -1143,7 +1163,6 @@ fn plain_mention_handoff_pauses_without_enqueueing_after_three_repeats() {
     let current = member_task(&store, "task", "codex").unwrap();
     dispatch::queue_handoff(&store, &current).unwrap();
 
-    assert_eq!(task(&store, "task").unwrap().status, "paused");
     let queued_for_deepseek: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='deepseek'",
@@ -1153,43 +1172,53 @@ fn plain_mention_handoff_pauses_without_enqueueing_after_three_repeats() {
         .unwrap();
     assert_eq!(
         queued_for_deepseek, 0,
-        "paused task after 3 repeated replies must not enqueue another @mention handoff"
+        "repeated replies must not enqueue another @mention handoff"
     );
+    let closing_for_codex: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='codex' AND message_id LIKE 'closing:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(closing_for_codex, 1, "repeated replies must trigger a closing turn");
 }
 
 #[test]
-fn plain_mention_handoff_enforces_max_dispatch_hops() {
+fn plain_mention_handoff_enforces_round_budget() {
     let (_dir, store, group) = fixture();
     let conn = store.connect().unwrap();
     conn.execute("DELETE FROM group_task_inputs", []).unwrap();
-    for idx in 0..dispatch::MAX_DISPATCH_HOPS {
+    conn.execute("UPDATE group_task_members SET model='model'", []).unwrap();
+    for idx in 0..dispatch::DEFAULT_DISCUSSION_ROUNDS {
         conn.execute(
-            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task',?1,'deepseek','model','hop','codex','delivered',0)",
-            params![format!("hop-{idx}")],
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task',?1,'deepseek','model','round','codex','delivered',0)",
+            params![format!("round-{idx}")],
         )
         .unwrap();
     }
     conn.execute(
-        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'codex-hop-overflow','assistant','@DeepSeek 再来一轮讨论','codex')",
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'codex-round-overflow','assistant','@DeepSeek 再来一轮讨论','codex')",
         [&group],
     )
     .unwrap();
     let current = member_task(&store, "task", "codex").unwrap();
     dispatch::queue_handoff(&store, &current).unwrap();
 
-    assert_eq!(task(&store, "task").unwrap().status, "paused");
-    let total_hops: u32 = conn
+    let total_non_closing_rounds = dispatch::dispatch_round_count(&conn, "task").unwrap();
+    assert_eq!(
+        total_non_closing_rounds,
+        dispatch::DEFAULT_DISCUSSION_ROUNDS,
+        "plain @mention handoff must stop enqueueing once round budget is reached"
+    );
+    let closing_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND source_agent!='user'",
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND message_id LIKE 'closing:%' AND status='queued'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        total_hops,
-        dispatch::MAX_DISPATCH_HOPS,
-        "plain @mention handoff must stop enqueueing once MAX_DISPATCH_HOPS is reached"
-    );
+    assert_eq!(closing_count, 1, "round budget exhaustion must enqueue a closing turn");
 }
 
 fn four_member_fixture() -> (tempfile::TempDir, Store, String) {
@@ -2108,4 +2137,349 @@ fn legacy_workspace_evidence_json_without_light_field_deserializes() {
     .to_string();
     let parsed: task_results::WorkspaceEvidence = serde_json::from_str(&legacy_json).unwrap();
     assert!(!parsed.light);
+}
+
+#[test]
+fn broadcast_interjection_cancels_receipts_bumps_generation_and_blocks_stale_handoff() {
+    let (_dir, store, group) = three_member_fixture();
+    let models: BTreeMap<String, String> = [
+        ("codex".into(), "model".into()),
+        ("deepseek".into(), "model".into()),
+        ("gemini".into(), "model".into()),
+    ]
+    .into_iter()
+    .collect();
+
+    let lead_origin_id: i64;
+    {
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task','u-0','gemini','model','开始辩论','user','delivered',0)",
+            [],
+        )
+        .unwrap();
+        lead_origin_id = conn.last_insert_rowid();
+        // Queued receipt with resume_input_id waiting for gemini
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation,resume_input_id) VALUES('task','r-old','gemini','model','【执行/讨论回执】deepseek 已完成','deepseek','queued',0,?1)",
+            [lead_origin_id],
+        )
+        .unwrap();
+        // Simulate codex currently running an old-generation dispatch
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation,parent_input_id) VALUES('task','d-running','codex','model','[[dispatch:return_to=gemini]]\n继续辩论','gemini','delivered',0,?1)",
+            [lead_origin_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE group_task_members SET status='running', source_agent='gemini', source_message='d-running' WHERE task_id='task' AND agent='codex'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let stale_codex = member_task(&store, "task", "codex").unwrap();
+    assert_eq!(stale_codex.generation, 0);
+
+    // User broadcasts a stop/redirect message to the whole group.
+    let prev = latest(&store, &group).unwrap();
+    enqueue_group_user_message(
+        &store,
+        &group,
+        "model",
+        "model",
+        "可以了不要讨论了，1+1=2 的赢了",
+        &models,
+        None,
+        prev,
+    )
+    .unwrap();
+
+    let conn = store.connect().unwrap();
+    // Generation must have incremented, and the old queued receipt must be cancelled.
+    assert_eq!(task(&store, "task").unwrap().generation, 1);
+    let receipt_status: String = conn
+        .query_row(
+            "SELECT status FROM group_task_inputs WHERE task_id='task' AND message_id='r-old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt_status, "cancelled");
+
+    // When the already-running old-generation codex turn finishes and tries to hand off / return a receipt,
+    // generation mismatch must silently reject it with zero new agent inputs enqueued.
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'codex-stale-reply','assistant','这是旧轮次的回复。\n```agentcrew-dispatch\n{\"to\":\"deepseek\",\"instruction\":\"继续反驳\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```','codex')",
+        [&group],
+    )
+    .unwrap();
+    dispatch::queue_handoff(&store, &stale_codex).unwrap();
+
+    let new_agent_inputs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND generation=1 AND source_agent!='user'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        new_agent_inputs, 0,
+        "stale generation turn must not enqueue any dispatch or receipt after broadcast interjection"
+    );
+}
+
+#[test]
+fn write_mode_dispatch_expands_budget_and_prompt_shows_remaining_rounds() {
+    let (_dir, store, group) = fixture();
+    store.connect().unwrap().execute("DELETE FROM group_task_inputs", []).unwrap();
+    store.connect().unwrap().execute("UPDATE group_task_members SET model='model'", []).unwrap();
+    enqueue(&store, "deepseek", "req-write");
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_inputs SET text='@DeepSeek 实现这个功能'", [])
+        .unwrap();
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    let lead = member_task(&store, "task", "deepseek").unwrap();
+    let evidence = task_results::capture(lead.workspace_path.as_deref().unwrap_or(""));
+    let first_prompt = prompt::build_prompt(&store, &lead, &evidence).unwrap();
+    assert!(
+        first_prompt.contains("本任务自动协作预算共 5 轮，已用 0 轮，剩余 5 轮"),
+        "prompt must display visible round budget: {first_prompt}"
+    );
+
+    // Dispatching with mode="write" should automatically expand max_turns to DEFAULT_EXECUTION_ROUNDS (10).
+    providers.finish(
+        &store,
+        &group,
+        "deepseek",
+        "```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"修改 main.rs\",\"mode\":\"write\",\"return_to_sender\":true}\n```",
+    );
+    assert!(providers.tick(&store));
+    let conn = store.connect().unwrap();
+    assert_eq!(
+        dispatch::task_round_budget(&conn, "task").unwrap(),
+        dispatch::DEFAULT_EXECUTION_ROUNDS
+    );
+    assert_eq!(dispatch::dispatch_round_count(&conn, "task").unwrap(), 1);
+}
+
+#[test]
+fn structured_dispatch_converges_into_closing_turn_on_similar_repeats_without_tools() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+    conn.execute("UPDATE group_task_members SET model='model'", []).unwrap();
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'u-1','user','@DeepSeek 讨论一下方案','deepseek')",
+        [&group],
+    )
+    .unwrap();
+    let user_seq: i64 = conn
+        .query_row(
+            "SELECT MAX(sequence) FROM codex_messages WHERE conversation_id=?1",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let reply_1 = "我们继续核对一下第三条边界条件的表述是否严谨，请再确认一次细节。\n```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"复核第三条\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```";
+    let reply_2 = "我们继续核对一下第三条边界条件的表述是否严谨，请再确认一次细节！\n```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"再复核第三条\",\"mode\":\"read_only\",\"return_to_sender\":true}\n```";
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'d-1','assistant',?2,'deepseek')",
+        params![&group, reply_1],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'d-2','assistant',?2,'deepseek')",
+        params![&group, reply_2],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_members SET sequence_start=?1 WHERE task_id='task' AND agent='deepseek'",
+        [user_seq],
+    )
+    .unwrap();
+
+    let current = member_task(&store, "task", "deepseek").unwrap();
+    dispatch::queue_handoff(&store, &current).unwrap();
+
+    let queued_for_codex: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='codex'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        queued_for_codex, 0,
+        "similar repeated dispatches without tool evidence must not keep dispatching"
+    );
+    let closing_for_deepseek: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='deepseek' AND message_id LIKE 'closing:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        closing_for_deepseek, 1,
+        "convergence detection must enqueue a closing turn for the lead"
+    );
+}
+
+#[test]
+fn closing_turn_completion_preserves_new_user_message_arriving_mid_turn() {
+    let (_dir, store, group) = fixture();
+    let models: BTreeMap<String, String> = [
+        ("codex".into(), "model".into()),
+        ("deepseek".into(), "model".into()),
+    ]
+    .into_iter()
+    .collect();
+    store.connect().unwrap().execute("DELETE FROM group_task_inputs", []).unwrap();
+    store.connect().unwrap().execute("UPDATE group_task_members SET model='model'", []).unwrap();
+    {
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation)
+             VALUES('task','closing:0:0','deepseek','model','[[dispatch:closing]]\n【收口轮】请总结。','system','queued',0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+    assert_eq!(*providers.starts.borrow(), ["deepseek"]);
+
+    // While deepseek is generating the closing turn, user sends a new targeted message to @Codex.
+    let prev = latest(&store, &group).unwrap();
+    enqueue_group_user_message(
+        &store,
+        &group,
+        "model",
+        "model",
+        "@Codex 顺便帮我查一下日志",
+        &models,
+        None,
+        prev,
+    )
+    .unwrap();
+
+    // Closing turn finishes; task must NOT transition to completed or cancel the newly queued user input.
+    providers.finish(&store, &group, "deepseek", "收口总结完成。");
+    assert!(providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "running");
+    assert_eq!(*providers.starts.borrow(), ["deepseek", "codex"]);
+
+    // Once codex replies to the new user message, task settles to idle cleanly.
+    providers.finish(&store, &group, "codex", "日志已查完。");
+    assert!(!providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "idle");
+}
+
+#[test]
+fn write_mode_dispatch_is_not_blocked_by_discussion_repetition_convergence() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+    conn.execute("UPDATE group_task_members SET model='model'", []).unwrap();
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'u-w1','user','@DeepSeek 继续推进代码修改','deepseek')",
+        [&group],
+    )
+    .unwrap();
+    let user_seq: i64 = conn
+        .query_row(
+            "SELECT MAX(sequence) FROM codex_messages WHERE conversation_id=?1",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let reply_1 = "请继续按约定补齐错误处理与测试，然后回传结果。\n```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"修改 src/a.rs\",\"mode\":\"write\",\"return_to_sender\":true}\n```";
+    let reply_2 = "请继续按约定补齐错误处理与测试，然后回传结果！\n```agentcrew-dispatch\n{\"to\":\"codex\",\"instruction\":\"修改 src/b.rs\",\"mode\":\"write\",\"return_to_sender\":true}\n```";
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'dw-1','assistant',?2,'deepseek')",
+        params![&group, reply_1],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'dw-2','assistant',?2,'deepseek')",
+        params![&group, reply_2],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_members SET sequence_start=?1 WHERE task_id='task' AND agent='deepseek'",
+        [user_seq],
+    )
+    .unwrap();
+
+    let current = member_task(&store, "task", "deepseek").unwrap();
+    dispatch::queue_handoff(&store, &current).unwrap();
+
+    let queued_for_codex: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND target_agent='codex' AND status='queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        queued_for_codex, 1,
+        "mode=write dispatch must not be swallowed by read-only repetition convergence"
+    );
+    let closing_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND message_id LIKE 'closing:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(closing_count, 0);
+}
+
+#[test]
+fn closing_turn_enqueue_is_idempotent_within_same_window() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+    conn.execute("UPDATE group_task_members SET model='model'", []).unwrap();
+    for idx in 0..dispatch::DEFAULT_DISCUSSION_ROUNDS {
+        conn.execute(
+            "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation) VALUES('task',?1,'deepseek','model','round','codex','delivered',0)",
+            params![format!("round-idem-{idx}")],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'codex-over-1','assistant','@DeepSeek 继续一','codex')",
+        [&group],
+    )
+    .unwrap();
+    let codex_cur = member_task(&store, "task", "codex").unwrap();
+    dispatch::queue_handoff(&store, &codex_cur).unwrap();
+
+    // A second agent hitting budget exhaustion in the same window must not enqueue a duplicate closing turn.
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'deepseek-over-2','assistant','@Codex 继续二','deepseek')",
+        [&group],
+    )
+    .unwrap();
+    let deepseek_cur = member_task(&store, "task", "deepseek").unwrap();
+    dispatch::queue_handoff(&store, &deepseek_cur).unwrap();
+
+    let closing_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM group_task_inputs WHERE task_id='task' AND message_id LIKE 'closing:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        closing_count, 1,
+        "at most one closing turn may be enqueued per (generation, user_window)"
+    );
 }
