@@ -156,15 +156,11 @@ fn apply_reasoning_effort(cmd: &mut Command, effort: Option<&str>) {
             cmd.env("CLAUDE_CODE_DISABLE_THINKING", "1");
             cmd.env("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1");
             cmd.env("MAX_THINKING_TOKENS", "0");
-            cmd.args([
-                "--effort",
-                "low",
-                "--settings",
-                r#"{"alwaysThinkingEnabled":false}"#,
-            ]);
+            cmd.env("CLAUDE_CODE_EFFORT_LEVEL", "low");
+            cmd.args(["--settings", r#"{"alwaysThinkingEnabled":false}"#]);
         }
         Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
-            cmd.args(["--effort", level]);
+            cmd.env("CLAUDE_CODE_EFFORT_LEVEL", level);
         }
         _ => {}
     }
@@ -1100,12 +1096,7 @@ mod tests {
             .collect();
         assert_eq!(
             args_off,
-            vec![
-                "--effort",
-                "low",
-                "--settings",
-                r#"{"alwaysThinkingEnabled":false}"#
-            ]
+            vec!["--settings", r#"{"alwaysThinkingEnabled":false}"#]
         );
         let envs_off: Vec<(String, Option<String>)> = cmd_off
             .get_envs()
@@ -1125,18 +1116,30 @@ mod tests {
         assert!(envs_off
             .iter()
             .any(|(k, v)| k == "MAX_THINKING_TOKENS" && v.as_deref() == Some("0")));
+        assert!(envs_off
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CODE_EFFORT_LEVEL" && v.as_deref() == Some("low")));
 
         let mut cmd_low = Command::new("claude");
         apply_reasoning_effort(&mut cmd_low, Some("low"));
-        let args_low: Vec<String> = cmd_low
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
+        assert_eq!(cmd_low.get_args().count(), 0);
+        let envs_low: Vec<(String, Option<String>)> = cmd_low
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
             .collect();
-        assert_eq!(args_low, vec!["--effort", "low"]);
+        assert!(envs_low
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CODE_EFFORT_LEVEL" && v.as_deref() == Some("low")));
 
         let mut cmd_none = Command::new("claude");
         apply_reasoning_effort(&mut cmd_none, None);
         assert_eq!(cmd_none.get_args().count(), 0);
+        assert_eq!(cmd_none.get_envs().count(), 0);
     }
 
     #[test]
