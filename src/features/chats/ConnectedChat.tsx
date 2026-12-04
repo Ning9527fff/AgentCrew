@@ -34,6 +34,7 @@ type Props = Pick<
   | "onDeleteSession"
   | "onGroupUpdated"
   | "sidebarControls"
+  | "headerExtra"
   | "onOpenGit"
   | "isDraft"
   | "onCreateDraftSession"

@@ -562,6 +562,12 @@ function time(value: string | null) {
   return date.toDateString() === new Date().toDateString() ? clock(value) : date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 }
 
+function isTodayDate(value: string | null) {
+  if (!value) return false;
+  const date = new Date(value);
+  return !Number.isNaN(date.getTime()) && date.toDateString() === new Date().toDateString();
+}
+
 function draftKey(session: ChatSession) {
   if ("group_id" in session) {
     return session.id === session.group_id ? `group:${session.group_id}` : `group:${session.group_id}:${session.id}`;
@@ -630,9 +636,21 @@ export function SessionSidebar<T extends ChatSession>({ title = "会话", sessio
   const [editingName, setEditingName] = useState("");
   const [editingSaving, setEditingSaving] = useState(false);
   const editingInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const committingRenameRef = useRef(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuTrigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
@@ -708,7 +726,7 @@ export function SessionSidebar<T extends ChatSession>({ title = "会话", sessio
         {onCollapse && <button type="button" className="sidebar-collapse-btn" title="收起会话列表" aria-label="收起会话列表" onClick={onCollapse}><Icon name="chevronsLeft" size={15} /></button>}
       </div>
     </div>
-    <label className="session-search"><Icon name="search" size={14} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder={searchPlaceholder} aria-label={searchPlaceholder} /></label>
+    <label className="session-search"><Icon name="search" size={14} /><input ref={searchInputRef} value={query} onChange={e => setQuery(e.target.value)} placeholder={searchPlaceholder} aria-label={searchPlaceholder} /><kbd>⌘K</kbd></label>
     <div className="session-filters">
       <button className={filter === "active" ? "active" : ""} aria-pressed={filter === "active"} onClick={() => setFilter("active")}>进行中</button>
       {(scheduledCount > 0 || filter === "scheduled") && (
@@ -718,21 +736,31 @@ export function SessionSidebar<T extends ChatSession>({ title = "会话", sessio
     </div>
     <div className="session-list">
       {showDraftRow && (
-        <div className="session-row active is-draft" aria-current="page">
-          <div className="session-select">
-            <span className="session-copy">
-              <span className="session-row-top">
-                <strong><span className="session-inline-icon"><Icon name="plus" size={13} /></span>新会话</strong>
+        <>
+          <div className="session-date-group">今天</div>
+          <div className="session-row active is-draft" aria-current="page">
+            <div className="session-select">
+              <span className="session-copy">
+                <span className="session-row-top">
+                  <strong><span className="session-inline-icon"><Icon name="plus" size={13} /></span>新会话</strong>
+                </span>
+                <small>发送首条消息后自动命名</small>
               </span>
-              <small>发送首条消息后自动命名</small>
-            </span>
+            </div>
           </div>
-        </div>
+        </>
       )}
-      {filtered.map(session => {
+      {filtered.map((session, idx) => {
         const isEditing = editingId === session.id;
         const isMenuOpen = menu?.id === session.id;
-        return <div className={`session-row ${selected?.id === session.id ? "active" : ""} ${isMenuOpen ? "menu-open" : ""}`} key={session.id}>
+        const bucket = isTodayDate(session.updated_at ?? session.created_at) ? "今天" : "更早";
+        const prevBucket = idx === 0
+          ? (showDraftRow ? "今天" : null)
+          : (isTodayDate(filtered[idx - 1].updated_at ?? filtered[idx - 1].created_at) ? "今天" : "更早");
+        const showGroupHeader = bucket !== prevBucket;
+        return <div key={session.id}>
+          {showGroupHeader && <div className="session-date-group">{bucket}</div>}
+          <div className={`session-row ${selected?.id === session.id ? "active" : ""} ${isMenuOpen ? "menu-open" : ""}`}>
           {isEditing ? (
             <div className="session-select is-editing">
               <span className="session-copy">
@@ -775,6 +803,7 @@ export function SessionSidebar<T extends ChatSession>({ title = "会话", sessio
             </button>
           )}
           <button className="session-row-menu" aria-label={`${session.name}的操作`} aria-expanded={isMenuOpen} disabled={saving || isEditing} onClick={e => { menuTrigger.current = e.currentTarget; const rect = e.currentTarget.getBoundingClientRect(); setMenu(menu?.id === session.id ? null : { id: session.id, top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 160)), left: Math.max(8, Math.min(rect.right - 155, window.innerWidth - 163)) }); }}><Icon name="more" size={15} /></button>
+        </div>
         </div>;
       })}
       {loading ? <p className="session-empty" role="status">正在读取会话…</p> : !filtered.length && !showDraftRow && <p className="session-empty">{query ? "没有找到相关会话" : filter === "archived" ? "还没有归档会话" : filter === "scheduled" ? "还没有定时任务会话" : "还没有会话，创建一个吧"}</p>}
