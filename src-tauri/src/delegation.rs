@@ -10,6 +10,19 @@ use tauri::Manager;
 const MAX_DELEGATION_HOPS: u32 = 20;
 const MAX_RECEIPT_ATTEMPTS: u32 = 5;
 const RECEIPT_RETRY_BACKOFF: Duration = Duration::from_secs(3);
+/// Soft budget a read-only worker is asked to stay within.
+const WORKER_TOOL_BUDGET: usize = 20;
+/// Runaway guard for read-only workers: exceeding this many tool calls stops
+/// the worker and returns its partial output to the lead. Write tasks have no
+/// cap, since stopping them midway can leave files half-edited.
+const MAX_WORKER_TOOL_CALLS: usize = 60;
+/// Number of trailing worker replies kept when a worker is stopped.
+const PARTIAL_REPLY_COUNT: i64 = 3;
+const WORKER_BUDGET_STOP_MARKER: &str = "[budget-stop]";
+/// Per-task cap on the worker reply inlined into the receipt.
+const RECEIPT_TASK_CHAR_LIMIT: usize = 4_000;
+/// Cap on all worker replies inlined into one receipt.
+const RECEIPT_TOTAL_CHAR_LIMIT: usize = 16_000;
 
 #[derive(Debug, Clone)]
 struct ReceiptRetryState {
@@ -91,6 +104,21 @@ static WATCH_LIST: OnceLock<Mutex<HashMap<String, WatchEntry>>> = OnceLock::new(
 static RECEIPT_RETRIES: OnceLock<Mutex<HashMap<String, ReceiptRetryState>>> = OnceLock::new();
 static IN_FLIGHT_RECEIPTS: OnceLock<Mutex<HashMap<String, InFlightReceipt>>> = OnceLock::new();
 static PENDING_CANCELS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+static PROMPT_CONTEXT_SENT: OnceLock<Mutex<HashMap<(String, String), PromptContextMarker>>> =
+    OnceLock::new();
+
+/// Records which delegation instructions were already delivered into a
+/// provider thread, so they are not re-sent with every user message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromptContextMarker {
+    hash: u64,
+    thread_id: Option<String>,
+    compacted_sequence: i64,
+}
+
+fn prompt_context_sent() -> &'static Mutex<HashMap<(String, String), PromptContextMarker>> {
+    PROMPT_CONTEXT_SENT.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn watches() -> &'static Mutex<HashMap<String, WatchEntry>> {
     WATCH_LIST.get_or_init(|| Mutex::new(HashMap::new()))
@@ -575,11 +603,7 @@ pub fn cancel_all(
     Ok(())
 }
 
-pub fn prompt_context(
-    store: &Store,
-    _conversation_id: &str,
-    lead_agent: &str,
-) -> Result<Option<String>, String> {
+fn build_prompt_context(store: &Store, lead_agent: &str) -> Result<Option<String>, String> {
     let available: Vec<agents::Agent> = agents::list(store)?
         .into_iter()
         .filter(|a| {
@@ -598,18 +622,138 @@ pub fn prompt_context(
         .collect::<Vec<_>>()
         .join("、");
     Ok(Some(format!(
-        "【按需委派能力（仅在需要时使用）】\n\
-         本机当前可协作的其他 Agent 成员：{roster}。\n\
-         当用户明确要求你让其他 Agent 协助、实现子模块、排查问题或只读交叉复核，或者你判断某个独立子任务由其他成员处理更合适时，请在回复末尾输出：\n\
+        "【按需委派】可协作成员：{roster}。\n\
+         用户要求让其他成员协助，或某个独立子任务更适合交给对方时，在回复末尾输出：\n\
          ```agentcrew-dispatch\n\
-         {{\"to\":\"成员id\",\"instruction\":\"精确、自包含的任务指令与相关文件路径\",\"mode\":\"read_only\",\"return_to_sender\":true}}\n\
+         {{\"to\":\"成员id\",\"instruction\":\"自包含的任务指令\",\"mode\":\"read_only\",\"return_to_sender\":true}}\n\
          ```\n\
-         每条派发必须带 mode：方案讨论、评审、分析、只读复核用 read_only；需要修改文件用 write。\n\
-         规则：\n\
-         1. 子 Agent 运行在隔离上下文中，不会看到本会话完整历史，请把目标、约束与相关文件路径写清楚。\n\
-         2. 对方完成后系统会自动将结果与工具记录回传给你，由你统一验收并向用户汇报。\n\
-         3. 若你能独立完成且用户未要求委派，请直接回复用户，不要输出派发块。"
+         - mode 必填：分析、评审、只读复核用 read_only；需要改文件用 write。\n\
+         - 对方看不到本会话。instruction 要写明目标、要查的文件或表、范围、要回答的问题和期望的返回格式。\n\
+         - 结果会自动回传给你，不用催问。对方发现的小问题你自己改，不必再派。\n\
+         - 能自己完成且用户没要求委派时，直接回答，不输出派发块。"
     )))
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn runtime_thread_id(store: &Store, agent: &str, conversation_id: &str) -> Option<String> {
+    let kind = agents::provider(store, agent).ok()?;
+    let table = agents::session_table(&kind).ok()?;
+    let runtime = agents::binding(store, agent, conversation_id).ok()?;
+    let connection = store.connect().ok()?;
+    connection
+        .query_row(
+            &format!("SELECT thread_id FROM {table} WHERE conversation_id=?1"),
+            [&runtime],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .filter(|t| is_real_thread_id(t))
+}
+
+/// Claude/Gemini store a `pending:{turn}` placeholder until the CLI reports
+/// its session id; treat that as "no thread yet".
+fn is_real_thread_id(thread_id: &str) -> bool {
+    let t = thread_id.trim();
+    !t.is_empty() && !t.starts_with("pending:")
+}
+
+/// Normalizes a dispatch `mode` to `read_only`, `write`, or `` (unspecified).
+fn normalize_mode(mode: Option<&str>) -> &'static str {
+    match mode.map(|m| m.trim().to_ascii_lowercase()).as_deref() {
+        Some("read_only" | "readonly" | "read-only") => "read_only",
+        Some("write") => "write",
+        _ => "",
+    }
+}
+
+fn last_compacted_sequence(store: &Store, conversation_id: &str, agent: &str) -> i64 {
+    store
+        .connect()
+        .ok()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT last_compacted_sequence FROM context_governance_state WHERE conversation_id=?1 AND agent_id=?2",
+                params![conversation_id, agent],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
+        .unwrap_or(0)
+}
+
+/// Whether instructions must be (re)sent, given what was last delivered.
+/// A marker recorded before the provider assigned a thread id adopts the first
+/// thread id seen afterwards.
+fn prompt_context_needed(
+    marker: Option<&mut PromptContextMarker>,
+    hash: u64,
+    thread_id: Option<&str>,
+    compacted_sequence: i64,
+) -> bool {
+    let Some(marker) = marker else {
+        return true;
+    };
+    if marker.hash != hash || marker.compacted_sequence != compacted_sequence {
+        return true;
+    }
+    match (marker.thread_id.as_deref(), thread_id) {
+        (_, None) => true,
+        (None, Some(current)) => {
+            marker.thread_id = Some(current.to_owned());
+            false
+        }
+        (Some(sent), Some(current)) => sent != current,
+    }
+}
+
+/// Delegation instructions for the lead agent. Thread-based providers keep
+/// every user message in their history, so the instructions are only sent
+/// when the thread is new, was rotated/compacted, or the roster changed.
+/// The `api` provider rebuilds history from storage and carries this in the
+/// system prompt, so it always gets the instructions.
+pub fn prompt_context(
+    store: &Store,
+    conversation_id: &str,
+    lead_agent: &str,
+) -> Result<Option<String>, String> {
+    let Some(text) = build_prompt_context(store, lead_agent)? else {
+        return Ok(None);
+    };
+    if agents::provider(store, lead_agent).ok().as_deref() == Some("api") {
+        return Ok(Some(text));
+    }
+    let hash = text_hash(&text);
+    let thread_id = runtime_thread_id(store, lead_agent, conversation_id);
+    let compacted = last_compacted_sequence(store, conversation_id, lead_agent);
+    let key = (conversation_id.to_owned(), lead_agent.to_owned());
+    let needed = match prompt_context_sent().lock() {
+        Ok(mut guard) => prompt_context_needed(guard.get_mut(&key), hash, thread_id.as_deref(), compacted),
+        Err(_) => true,
+    };
+    Ok(needed.then_some(text))
+}
+
+/// Call after a send that carried `prompt_context` output succeeded.
+pub fn note_prompt_context_sent(store: &Store, conversation_id: &str, lead_agent: &str, text: &str) {
+    let marker = PromptContextMarker {
+        hash: text_hash(text),
+        thread_id: runtime_thread_id(store, lead_agent, conversation_id),
+        compacted_sequence: last_compacted_sequence(store, conversation_id, lead_agent),
+    };
+    if let Ok(mut guard) = prompt_context_sent().lock() {
+        guard.insert((conversation_id.to_owned(), lead_agent.to_owned()), marker);
+    }
 }
 
 pub fn watch(store: &Store, conversation_id: &str, lead_agent: &str, lead_model: &str) {
@@ -752,29 +896,106 @@ fn ensure_worker_conversation(
     Ok(())
 }
 
-fn worker_tool_evidence(store: &Store, worker_conversation_id: &str) -> String {
-    let Ok(connection) = store.connect() else {
-        return String::new();
-    };
-    let Ok(mut stmt) = connection.prepare(
-        "SELECT item_id, text FROM codex_messages WHERE conversation_id=?1 AND role='tool' ORDER BY sequence ASC",
-    ) else {
-        return String::new();
-    };
-    let Ok(rows) = stmt.query_map([worker_conversation_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for row in rows.flatten() {
-        let excerpt: String = row.1.chars().take(2000).collect();
-        out.push_str(&format!("\n工具 {0}：\n{excerpt}\n", row.0));
-        if out.len() > 8000 {
-            break;
-        }
+fn worker_tool_count(connection: &rusqlite::Connection, worker_conversation_id: &str) -> usize {
+    connection
+        .query_row(
+            // DeepSeek stores a call row (`deepseek:call:{id}`) and a separate
+            // result row per tool call; count only the call rows for it.
+            "SELECT COUNT(*) FROM codex_messages
+             WHERE conversation_id=?1 AND role='tool'
+               AND NOT (COALESCE(agent,'')='deepseek' AND item_id NOT LIKE '%call:%')",
+            [worker_conversation_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
+}
+
+/// The last few worker replies (oldest first), so a trailing transition line
+/// such as "next I'll check table X" doesn't hide the findings before it.
+fn worker_partial_reply(connection: &rusqlite::Connection, worker_conversation_id: &str) -> Option<String> {
+    let mut stmt = connection
+        .prepare(
+            "SELECT text FROM codex_messages
+             WHERE conversation_id=?1 AND role='assistant' AND TRIM(COALESCE(text,''))!=''
+             ORDER BY sequence DESC LIMIT ?2",
+        )
+        .ok()?;
+    let mut texts = stmt
+        .query_map(params![worker_conversation_id, PARTIAL_REPLY_COUNT], |r| r.get::<_, String>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if texts.is_empty() {
+        return None;
     }
-    out
+    texts.reverse();
+    Some(texts.join("\n\n"))
+}
+
+fn one_line(text: &str, max_chars: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max_chars {
+        format!("{}…", flat.chars().take(max_chars).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+fn build_worker_prompt(lead_agent: &str, instruction: &str, mode: &str) -> String {
+    let mode_rule = if mode == "read_only" {
+        format!(
+            "- 本次是只读任务，不要修改任何文件。\n\
+             - 先想清楚再动手，尽量把多个查询合并到一条命令或一个脚本里；工具调用尽量不超过 {WORKER_TOOL_BUDGET} 次，超过 {MAX_WORKER_TOOL_CALLS} 次会被系统停止。\n"
+        )
+    } else {
+        "- 先想清楚再动手，尽量把多个查询合并到一条命令或一个脚本里，避免重复查看同样的内容。\n".to_owned()
+    };
+    format!(
+        "来自主负责人 {lead_agent} 的委派子任务。你看不到主会话，只按下面的指令做。\n\
+         要求：\n\
+         - 自己完成，不要再委派给其他 Agent。\n\
+         {mode_rule}\
+         - 命令只打印汇总和少量样本行，不要输出大段原始数据。\n\
+         - 最后只返回结论、关键依据（文件路径和行号，或关键数据）、不确定点，控制在 1500 字以内；有代码修改时列出改动的文件。\n\
+         完成后系统会自动回传给 {lead_agent}。\n\n\
+         指令：\n{instruction}"
+    )
+}
+
+/// Builds the receipt for the lead agent: final replies only (no tool
+/// transcripts, no echoed instruction), capped per task and in total.
+fn build_receipt(items: &[(String, String, String, Option<String>, Option<String>, usize)]) -> String {
+    let mut remaining = RECEIPT_TOTAL_CHAR_LIMIT;
+    let mut blocks = Vec::new();
+    for (worker_agent, instruction, status, summary, error, tool_calls) in items {
+        let body = if status == "completed" {
+            summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("（无正文输出）")
+                .to_owned()
+        } else {
+            format!("执行未完成（{status}）：{}", error.as_deref().unwrap_or("未知错误"))
+        };
+        let limit = RECEIPT_TASK_CHAR_LIMIT.min(remaining);
+        let total_chars = body.chars().count();
+        let shown = if total_chars > limit {
+            let cut: String = body.chars().take(limit).collect();
+            format!("{cut}\n…（已截断，共 {total_chars} 字，完整内容见子会话）")
+        } else {
+            body
+        };
+        remaining = remaining.saturating_sub(total_chars.min(limit));
+        blocks.push(format!(
+            "### {worker_agent} · {status} · 工具调用 {tool_calls} 次\n任务：{}\n\n{shown}",
+            one_line(instruction, 80)
+        ));
+    }
+    format!(
+        "【委派子任务回执】以下是子任务的最终回复（工具过程见各自子会话）。只读结论可直接采用，有明显疑点再自己核实；改文件的任务抽查关键改动即可。整理后向用户给出结论，需要继续时可再次委派。\n\n{}",
+        blocks.join("\n\n---\n\n")
+    )
 }
 
 fn is_globally_paused(store: &Store) -> bool {
@@ -972,8 +1193,8 @@ pub fn tick(app: &tauri::AppHandle) {
                 "INSERT INTO delegated_tasks(
                     id, parent_conversation_id, parent_message_id, lead_agent, lead_model,
                     worker_agent, worker_model, worker_conversation_id, instruction,
-                    return_to_sender, status, hop_count
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11)",
+                    return_to_sender, status, hop_count, mode
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'queued',?11,?12)",
                 params![
                     task_id,
                     entry.conversation_id,
@@ -986,6 +1207,7 @@ pub fn tick(app: &tauri::AppHandle) {
                     req.instruction,
                     if req.return_to_sender { 1 } else { 0 },
                     entry.hop_count + 1,
+                    normalize_mode(req.mode.as_deref()),
                 ],
             );
         }
@@ -993,7 +1215,7 @@ pub fn tick(app: &tauri::AppHandle) {
     }
 
     // Step B: launch queued delegated tasks (skipped while globally paused).
-    let queued: Vec<(String, String, String, String, String, String, String)> = if paused {
+    let queued: Vec<(String, String, String, String, String, String, String, String)> = if paused {
         Vec::new()
     } else {
         store
@@ -1002,7 +1224,7 @@ pub fn tick(app: &tauri::AppHandle) {
             .and_then(|c| {
                 let mut stmt = c
                     .prepare(
-                        "SELECT id, parent_conversation_id, lead_agent, worker_agent, worker_model, worker_conversation_id, instruction
+                        "SELECT id, parent_conversation_id, lead_agent, worker_agent, worker_model, worker_conversation_id, instruction, mode
                          FROM delegated_tasks WHERE status='queued' ORDER BY created_at ASC",
                     )
                     .ok()?;
@@ -1016,6 +1238,7 @@ pub fn tick(app: &tauri::AppHandle) {
                             r.get(4)?,
                             r.get(5)?,
                             r.get(6)?,
+                            r.get(7)?,
                         ))
                     })
                     .ok()?;
@@ -1024,7 +1247,7 @@ pub fn tick(app: &tauri::AppHandle) {
             .unwrap_or_default()
     };
 
-    for (task_id, parent_cid, lead_agent, worker_agent, worker_model, worker_cid, instruction) in queued {
+    for (task_id, parent_cid, lead_agent, worker_agent, worker_model, worker_cid, instruction, mode) in queued {
         if worker_model.trim().is_empty() {
             if let Ok(c) = store.connect() {
                 let _ = mark_task_failed_if_status(&c, &task_id, "queued", "未找到可用的模型配置");
@@ -1065,11 +1288,7 @@ pub fn tick(app: &tauri::AppHandle) {
         if !claimed {
             continue;
         }
-        let worker_prompt = format!(
-            "来自主负责人 {lead_agent} 的按需委派子任务。\n\
-             请专注于以下精确指令并直接给出完整结果（若有代码修改请落实到项目文件；若为只读复核请给出明确依据与发现）。完成后系统会自动回传给 {lead_agent}。\n\n\
-             {instruction}"
-        );
+        let worker_prompt = build_worker_prompt(&lead_agent, &instruction, &mode);
         let send_res = providers::resolve(&kind).and_then(|adapter| {
             adapter.send_with_context(app, &store, &worker_cid, &worker_model, &worker_prompt, "user", None)
         });
@@ -1093,24 +1312,24 @@ pub fn tick(app: &tauri::AppHandle) {
     }
 
     // Step C: poll running delegated tasks.
-    let running: Vec<(String, String, String, String)> = store
+    let running: Vec<(String, String, String, String, String)> = store
         .connect()
         .ok()
         .and_then(|c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT id, parent_conversation_id, worker_agent, worker_conversation_id
+                    "SELECT id, parent_conversation_id, worker_agent, worker_conversation_id, mode
                      FROM delegated_tasks WHERE status='running'",
                 )
                 .ok()?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .ok()?;
             rows.collect::<Result<Vec<_>, _>>().ok()
         })
         .unwrap_or_default();
 
-    for (task_id, parent_cid, worker_agent, worker_cid) in running {
+    for (task_id, parent_cid, worker_agent, worker_cid, mode) in running {
         let Ok(kind) = agents::provider(&store, &worker_agent) else {
             continue;
         };
@@ -1121,12 +1340,53 @@ pub fn tick(app: &tauri::AppHandle) {
             continue;
         };
         let status = session["status"].as_str().unwrap_or("");
-        if crate::codex::active(status) {
-            continue;
-        }
         let Ok(c) = store.connect() else {
             continue;
         };
+        if crate::codex::active(status) {
+            if mode == "read_only" && worker_tool_count(&c, &worker_cid) > MAX_WORKER_TOOL_CALLS {
+                let flagged = c
+                    .execute(
+                        "UPDATE delegated_tasks SET error=?2
+                         WHERE id=?1 AND status='running' AND COALESCE(error,'') NOT LIKE ?3",
+                        params![
+                            task_id,
+                            format!("{WORKER_BUDGET_STOP_MARKER} 工具调用超过 {MAX_WORKER_TOOL_CALLS} 次，已被系统停止"),
+                            format!("{WORKER_BUDGET_STOP_MARKER}%"),
+                        ],
+                    )
+                    .unwrap_or(0);
+                if flagged > 0 {
+                    try_cancel_worker(app, &store, &task_id, &worker_agent, &worker_cid);
+                    crate::events::emit_conversation_sync(&parent_cid);
+                }
+            }
+            continue;
+        }
+        let budget_stopped = c
+            .query_row(
+                "SELECT COALESCE(error,'') LIKE ?2 FROM delegated_tasks WHERE id=?1",
+                params![task_id, format!("{WORKER_BUDGET_STOP_MARKER}%")],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        if budget_stopped {
+            // Return the partial reply to the lead as a completed receipt
+            // instead of a user cancellation (which would skip the receipt).
+            let partial = worker_partial_reply(&c, &worker_cid);
+            let summary = format!(
+                "（注意：这是被截断的结果。子任务工具调用超过 {MAX_WORKER_TOOL_CALLS} 次，已被系统停止，以下是停止前最后几段输出，不代表最终结论。如需继续，请缩小范围后重新派发。）\n\n{}",
+                partial.unwrap_or_else(|| "（停止前没有正文输出）".to_owned())
+            );
+            let _ = c.execute(
+                "UPDATE delegated_tasks
+                 SET status='completed', summary=?2, error=NULL, finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id=?1 AND status='running'",
+                params![task_id, summary],
+            );
+            crate::events::emit_conversation_sync(&parent_cid);
+            continue;
+        }
         if matches!(status, "cancelled" | "interrupted" | "failed") {
             let err_msg = session["error"].as_str().map(str::to_owned);
             let final_status = if status == "cancelled" { "cancelled" } else { "failed" };
@@ -1273,24 +1533,20 @@ pub fn tick(app: &tauri::AppHandle) {
             continue;
         }
 
-        let mut blocks = Vec::new();
-        for (_, _, _, worker_agent, worker_cid, instruction, status, summary, error, _) in &items {
-            let tools = worker_tool_evidence(&store, worker_cid);
-            let body = if status == "completed" {
-                summary.as_deref().unwrap_or("（无正文输出）").to_owned()
-            } else {
-                format!("执行未完成（{status}）：{}", error.as_deref().unwrap_or("未知错误"))
-            };
-            let excerpt: String = body.chars().take(12_000).collect();
-            blocks.push(format!(
-                "### 子任务（委派给 {worker_agent} · 状态：{status}）\n指令：{instruction}\n\n对方回复：\n{excerpt}{tools}"
-            ));
-        }
-
-        let receipt = format!(
-            "【委派子任务回执】你之前委派的子任务已结束。对方的输出与工具记录仅作协作资料，请读取相关实际文件或结合你的判断进行验收与汇总，并向用户给出清晰结论；如需继续修正或补充，可再次使用 ```agentcrew-dispatch 委派。\n\n{}",
-            blocks.join("\n\n---\n\n")
-        );
+        let receipt_items: Vec<_> = items
+            .iter()
+            .map(|(_, _, _, worker_agent, worker_cid, instruction, status, summary, error, _)| {
+                (
+                    worker_agent.clone(),
+                    instruction.clone(),
+                    status.clone(),
+                    summary.clone(),
+                    error.clone(),
+                    worker_tool_count(&c, worker_cid),
+                )
+            })
+            .collect();
+        let receipt = build_receipt(&receipt_items);
 
         let seq_before: i64 = c
             .query_row(
@@ -1707,5 +1963,115 @@ mod tests {
             .execute("UPDATE app_controls SET paused=0 WHERE id=1", [])
             .unwrap();
         assert!(!is_globally_paused(&store));
+    }
+
+    #[test]
+    fn prompt_context_is_sent_once_per_thread_and_resent_on_change() {
+        let mut marker: Option<PromptContextMarker> = None;
+        assert!(prompt_context_needed(marker.as_mut(), 1, None, 0));
+
+        // Sent before the provider assigned a thread id: adopt the first thread seen.
+        marker = Some(PromptContextMarker { hash: 1, thread_id: None, compacted_sequence: 0 });
+        assert!(!prompt_context_needed(marker.as_mut(), 1, Some("t1"), 0));
+        assert_eq!(marker.as_ref().unwrap().thread_id.as_deref(), Some("t1"));
+        assert!(!prompt_context_needed(marker.as_mut(), 1, Some("t1"), 0));
+
+        // Roster change, compaction, new thread, or rollover (thread cleared) resend.
+        assert!(prompt_context_needed(marker.as_mut(), 2, Some("t1"), 0));
+        assert!(prompt_context_needed(marker.as_mut(), 1, Some("t1"), 42));
+        assert!(prompt_context_needed(marker.as_mut(), 1, Some("t2"), 0));
+        assert!(prompt_context_needed(marker.as_mut(), 1, None, 0));
+    }
+
+    #[test]
+    fn receipt_carries_final_reply_only_and_is_capped() {
+        let long_instruction = "检查 ".repeat(100);
+        let items = vec![
+            ("gemini".to_owned(), long_instruction, "completed".to_owned(), Some("结".repeat(10_000)), None, 12),
+            ("codex".to_owned(), "改 a.rs".to_owned(), "failed".to_owned(), None, Some("boom".to_owned()), 0),
+        ];
+        let receipt = build_receipt(&items);
+        assert!(receipt.contains("工具调用 12 次"));
+        assert!(receipt.contains("已截断，共 10000 字"));
+        assert!(receipt.contains("执行未完成（failed）：boom"));
+        assert!(!receipt.contains(&"检查 ".repeat(30)), "instruction must not be echoed in full");
+        assert!(!receipt.contains("读取相关实际文件"));
+        assert!(receipt.chars().count() < RECEIPT_TASK_CHAR_LIMIT + 1_000);
+
+        let many: Vec<_> = (0..6)
+            .map(|i| (format!("w{i}"), "t".to_owned(), "completed".to_owned(), Some("x".repeat(5_000)), None, 1))
+            .collect();
+        let receipt = build_receipt(&many);
+        assert!(receipt.matches('x').count() <= RECEIPT_TOTAL_CHAR_LIMIT);
+    }
+
+    #[test]
+    fn worker_prompt_forbids_redelegation_and_sets_budget() {
+        let prompt = build_worker_prompt("claude", "查 a 表", "read_only");
+        assert!(prompt.contains("不要再委派"));
+        assert!(prompt.contains("不要修改任何文件"));
+        assert!(prompt.contains(&MAX_WORKER_TOOL_CALLS.to_string()));
+        assert!(prompt.ends_with("查 a 表"));
+
+        let write = build_worker_prompt("claude", "改 a 文件", "write");
+        assert!(write.contains("不要再委派"));
+        assert!(!write.contains("会被系统停止"));
+        assert!(!write.contains("不要修改任何文件"));
+        assert!(write.ends_with("改 a 文件"));
+    }
+
+    #[test]
+    fn mode_normalization_and_pending_thread_ids() {
+        assert_eq!(normalize_mode(Some("read-only")), "read_only");
+        assert_eq!(normalize_mode(Some(" READONLY ")), "read_only");
+        assert_eq!(normalize_mode(Some("write")), "write");
+        assert_eq!(normalize_mode(Some("other")), "");
+        assert_eq!(normalize_mode(None), "");
+        assert!(!is_real_thread_id("pending:3"));
+        assert!(!is_real_thread_id("  "));
+        assert!(is_real_thread_id("8f2c-session"));
+    }
+
+    #[test]
+    fn worker_tool_count_counts_deepseek_calls_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("tool-count.sqlite")).unwrap();
+        let c = store.connect().unwrap();
+        for cid in ["w-ds", "w-cl"] {
+            c.execute("INSERT INTO conversations(id, workspace_path) VALUES(?1, '/tmp')", [cid]).unwrap();
+        }
+        for (cid, item, agent) in [
+            ("w-ds", "deepseek:call:a", "deepseek"),
+            ("w-ds", "deepseek:r1", "deepseek"),
+            ("w-ds", "deepseek:call:b", "deepseek"),
+            ("w-ds", "deepseek:r2", "deepseek"),
+            ("w-cl", "tool-1", "claude"),
+            ("w-cl", "tool-2", "claude"),
+        ] {
+            c.execute(
+                "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool','x',?3)",
+                params![cid, item, agent],
+            )
+            .unwrap();
+        }
+        assert_eq!(worker_tool_count(&c, "w-ds"), 2);
+        assert_eq!(worker_tool_count(&c, "w-cl"), 2);
+    }
+
+    #[test]
+    fn partial_reply_keeps_last_few_replies_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("partial.sqlite")).unwrap();
+        let c = store.connect().unwrap();
+        c.execute("INSERT INTO conversations(id, workspace_path) VALUES('w', '/tmp')", []).unwrap();
+        assert_eq!(worker_partial_reply(&c, "w"), None);
+        for (i, text) in ["一", "二", "", "三", "接下来查 x 表"].iter().enumerate() {
+            c.execute(
+                "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES('w',?1,'assistant',?2,'claude')",
+                params![format!("m{i}"), text],
+            )
+            .unwrap();
+        }
+        assert_eq!(worker_partial_reply(&c, "w").as_deref(), Some("二\n\n三\n\n接下来查 x 表"));
     }
 }

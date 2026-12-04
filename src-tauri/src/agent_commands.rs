@@ -256,6 +256,7 @@ pub async fn agent_send(
             &refs,
         )?;
         let delegation_ctx = crate::delegation::prompt_context(&store, &id, &agent)?;
+        let delegation_sent = delegation_ctx.clone();
         let extra_parts: Vec<String> = [rollover_ctx, wiki_ctx, delegation_ctx]
             .into_iter()
             .flatten()
@@ -276,6 +277,9 @@ pub async fn agent_send(
             extra_context.as_deref(),
         );
         if res.is_ok() {
+            if let Some(ctx) = delegation_sent.as_deref() {
+                crate::delegation::note_prompt_context_sent(&store, &id, &agent, ctx);
+            }
             crate::delegation::watch(&store, &id, &agent, &model);
         }
         res

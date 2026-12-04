@@ -110,6 +110,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/031_api_agents.sql"),
     include_str!("../../migrations/032_single_chat_queue_sending.sql"),
     include_str!("../../migrations/033_group_dispatch_chain.sql"),
+    include_str!("../../migrations/034_delegated_task_mode.sql"),
 ];
 
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
