@@ -610,6 +610,13 @@ pub fn estimate_context_window(provider_kind: &str, model: &str) -> i64 {
                 272_000
             }
         }
+        "claude" => {
+            if lower.contains("1m") {
+                1_000_000
+            } else {
+                200_000
+            }
+        }
         "gemini" => 1_048_576,
         "deepseek" => {
             if lower.contains("64k") {
@@ -836,5 +843,13 @@ mod tests {
         // DeepSeek: 1M non-cached ($0.27) + 1M cached ($0.07) + 1M output ($1.10) = $1.44
         let ds_cost = estimate_cost_usd("deepseek", "deepseek-flash", 1_000_000, 1_000_000, 1_000_000);
         assert!((ds_cost - 1.44).abs() < 1e-6, "unexpected deepseek cost: {ds_cost}");
+    }
+
+    #[test]
+    fn estimates_claude_context_window() {
+        assert_eq!(estimate_context_window("claude", "opus"), 200_000);
+        assert_eq!(estimate_context_window("claude", "sonnet"), 200_000);
+        assert_eq!(estimate_context_window("claude", "claude-opus-4-1"), 200_000);
+        assert_eq!(estimate_context_window("claude", "sonnet[1m]"), 1_000_000);
     }
 }

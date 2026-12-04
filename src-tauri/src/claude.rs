@@ -129,14 +129,61 @@ impl Installation {
     }
 }
 
+fn claude_reasoning_efforts() -> Value {
+    json!([
+        {"reasoningEffort": "off", "description": "关闭深度思考，响应最快"},
+        {"reasoningEffort": "low", "description": "轻量思考，兼顾速度与基础推理"},
+        {"reasoningEffort": "medium", "description": "均衡思考，适合日常开发与评审"},
+        {"reasoningEffort": "high", "description": "深度思考，适合复杂问题分析"},
+        {"reasoningEffort": "max", "description": "极限思考，耗时最长、推理最充分"}
+    ])
+}
+
 fn default_models() -> Vec<Value> {
+    let efforts = claude_reasoning_efforts();
     vec![
-        json!({"model": "sonnet", "displayName": "Claude Sonnet (默认)", "isDefault": true}),
-        json!({"model": "opus", "displayName": "Claude Opus", "isDefault": false}),
-        json!({"model": "haiku", "displayName": "Claude Haiku", "isDefault": false}),
-        json!({"model": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5", "isDefault": false}),
-        json!({"model": "claude-opus-4-1", "displayName": "Claude Opus 4.1", "isDefault": false}),
+        json!({"model": "sonnet", "displayName": "Claude Sonnet (默认)", "isDefault": true, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
+        json!({"model": "opus", "displayName": "Claude Opus", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
+        json!({"model": "haiku", "displayName": "Claude Haiku", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
+        json!({"model": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
+        json!({"model": "claude-opus-4-1", "displayName": "Claude Opus 4.1", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
     ]
+}
+
+fn apply_reasoning_effort(cmd: &mut Command, effort: Option<&str>) {
+    match effort {
+        Some("off") => {
+            cmd.env("CLAUDE_CODE_DISABLE_THINKING", "1");
+            cmd.env("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1");
+            cmd.env("MAX_THINKING_TOKENS", "0");
+            cmd.args([
+                "--effort",
+                "low",
+                "--settings",
+                r#"{"alwaysThinkingEnabled":false}"#,
+            ]);
+        }
+        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
+            cmd.args(["--effort", level]);
+        }
+        _ => {}
+    }
+}
+
+fn extract_claude_usage(u: &Value) -> Option<(i64, i64, i64)> {
+    let input = u["input_tokens"].as_i64().unwrap_or(0).max(0);
+    let cache_creation = u["cache_creation_input_tokens"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(0);
+    let cache_read = u["cache_read_input_tokens"].as_i64().unwrap_or(0).max(0);
+    let output = u["output_tokens"].as_i64().unwrap_or(0).max(0);
+    let non_cached_input = input + cache_creation;
+    if non_cached_input > 0 || cache_read > 0 || output > 0 {
+        Some((non_cached_input, output, cache_read))
+    } else {
+        None
+    }
 }
 
 fn claude_image_media_type(mime: &str) -> Option<&'static str> {
@@ -525,6 +572,7 @@ impl Runtime {
         let store_path = store.path.clone();
         let conv_owned = conversation.to_owned();
         let model_owned = model.to_owned();
+        let effort_owned = crate::reasoning::read(store, conversation, "claude", model)?;
         let text_owned = match extra_context.map(str::trim).filter(|s| !s.is_empty()) {
             Some(ctx) => format!("{ctx}\n\n---\n\n{text}"),
             None => text.to_owned(),
@@ -589,6 +637,8 @@ impl Runtime {
                 cmd.arg("--add-dir").arg(dir);
             }
 
+            apply_reasoning_effort(&mut cmd, effort_owned.as_deref());
+
             if let Some(ref sid) = resume_session_id {
                 cmd.args(["--resume", sid]);
             }
@@ -649,6 +699,7 @@ impl Runtime {
             let mut any_emitted_text = false;
             let mut saw_tool_in_msg = false;
             let mut had_error: Option<String> = None;
+            let mut last_assistant_usage: Option<(i64, i64, i64)> = None;
             let mut tool_payloads: std::collections::HashMap<String, Value> =
                 std::collections::HashMap::new();
 
@@ -726,6 +777,9 @@ impl Runtime {
                             }
                         }
                         "assistant" => {
+                            if let Some(usage) = extract_claude_usage(&val["message"]["usage"]) {
+                                last_assistant_usage = Some(usage);
+                            }
                             if let Some(blocks) = val["message"]["content"].as_array() {
                                 for (idx, block) in blocks.iter().enumerate() {
                                     match block["type"].as_str().unwrap_or("") {
@@ -861,11 +915,9 @@ impl Runtime {
                                     }
                                 }
                             }
-                            let u = &val["usage"];
-                            let input_tokens = u["input_tokens"].as_i64().unwrap_or(0);
-                            let output_tokens = u["output_tokens"].as_i64().unwrap_or(0);
-                            let cache_read = u["cache_read_input_tokens"].as_i64().unwrap_or(0);
-                            if input_tokens > 0 || output_tokens > 0 {
+                            if let Some((input_tokens, output_tokens, cache_read)) =
+                                last_assistant_usage.or_else(|| extract_claude_usage(&val["usage"]))
+                            {
                                 crate::usage::record(
                                     &store.path,
                                     "claude",
@@ -1020,5 +1072,86 @@ mod tests {
             4_000
         );
         assert_eq!(truncate_chars("短输出", 4_000), "短输出");
+    }
+
+    #[test]
+    fn default_models_advertise_reasoning_efforts() {
+        let models = default_models();
+        assert!(!models.is_empty());
+        for m in &models {
+            assert_eq!(m["defaultReasoningEffort"], "medium");
+            let efforts: Vec<&str> = m["supportedReasoningEfforts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["reasoningEffort"].as_str())
+                .collect();
+            assert_eq!(efforts, vec!["off", "low", "medium", "high", "max"]);
+        }
+    }
+
+    #[test]
+    fn applies_reasoning_effort_args_and_env() {
+        let mut cmd_off = Command::new("claude");
+        apply_reasoning_effort(&mut cmd_off, Some("off"));
+        let args_off: Vec<String> = cmd_off
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args_off,
+            vec![
+                "--effort",
+                "low",
+                "--settings",
+                r#"{"alwaysThinkingEnabled":false}"#
+            ]
+        );
+        let envs_off: Vec<(String, Option<String>)> = cmd_off
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs_off
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CODE_DISABLE_THINKING" && v.as_deref() == Some("1")));
+        assert!(envs_off
+            .iter()
+            .any(|(k, v)| k == "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING" && v.as_deref() == Some("1")));
+        assert!(envs_off
+            .iter()
+            .any(|(k, v)| k == "MAX_THINKING_TOKENS" && v.as_deref() == Some("0")));
+
+        let mut cmd_low = Command::new("claude");
+        apply_reasoning_effort(&mut cmd_low, Some("low"));
+        let args_low: Vec<String> = cmd_low
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args_low, vec!["--effort", "low"]);
+
+        let mut cmd_none = Command::new("claude");
+        apply_reasoning_effort(&mut cmd_none, None);
+        assert_eq!(cmd_none.get_args().count(), 0);
+    }
+
+    #[test]
+    fn extracts_claude_single_turn_usage_including_cache_creation() {
+        let u = json!({
+            "input_tokens": 3,
+            "cache_creation_input_tokens": 6459,
+            "cache_read_input_tokens": 133304,
+            "output_tokens": 485
+        });
+        assert_eq!(extract_claude_usage(&u), Some((6462, 485, 133304)));
+        assert_eq!(extract_claude_usage(&json!({})), None);
+        assert_eq!(
+            extract_claude_usage(&json!({"cache_read_input_tokens": 1000})),
+            Some((0, 0, 1000))
+        );
     }
 }

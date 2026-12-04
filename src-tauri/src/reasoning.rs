@@ -16,6 +16,7 @@ pub fn save(
             "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
         ),
         "deepseek" => matches!(effort, "off" | "low" | "high" | "max"),
+        "claude" => matches!(effort, "off" | "low" | "medium" | "high" | "xhigh" | "max"),
         _ => false,
     };
     if !valid || model.is_empty() {
@@ -60,7 +61,10 @@ mod tests {
         let store = Store::open(path.clone()).unwrap();
         save(&store, "chat", "deepseek", "model", Some("off")).unwrap();
         save(&store, "chat", "codex", "model", Some("high")).unwrap();
+        save(&store, "chat", "claude", "opus", Some("off")).unwrap();
+        save(&store, "chat", "claude", "sonnet", Some("low")).unwrap();
         assert!(save(&store, "chat", "deepseek", "model", Some("medium")).is_err());
+        assert!(save(&store, "chat", "claude", "opus", Some("ultra")).is_err());
         let store = Store::open(path).unwrap();
         assert_eq!(
             read(&store, "chat", "deepseek", "model")
@@ -71,6 +75,14 @@ mod tests {
         assert_eq!(
             read(&store, "chat", "codex", "model").unwrap().as_deref(),
             Some("high")
+        );
+        assert_eq!(
+            read(&store, "chat", "claude", "opus").unwrap().as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            read(&store, "chat", "claude", "sonnet").unwrap().as_deref(),
+            Some("low")
         );
         assert_eq!(read(&store, "other", "deepseek", "model").unwrap(), None);
         assert_eq!(read(&store, "chat", "deepseek", "other").unwrap(), None);
