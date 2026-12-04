@@ -4,8 +4,10 @@ import MessageBody from "./MessageBody";
 import { elapsed, type ReplyBlock } from "./activity";
 import {
   collapseWorkLogItems,
+  groupWorkLogTimeline,
   parseWorkLogItem,
   type FileDiffEntry,
+  type WorkLogGroup,
   type WorkLogItem,
   type WorkLogStatus,
 } from "./worklog";
@@ -216,6 +218,47 @@ function WorkLogRow({ item, defaultOpen, turnActive }: { item: WorkLogItem; defa
   );
 }
 
+function groupIcon(group: WorkLogGroup): IconName {
+  if (group.commands > 0 && group.reads === 0 && group.searches === 0) return "terminal";
+  if (group.reads > 0 && group.commands === 0 && group.searches === 0) return "file";
+  if (group.searches > 0 && group.commands === 0 && group.reads === 0) return "search";
+  return "terminal";
+}
+
+function WorkLogGroupRow({ group, turnActive }: { group: WorkLogGroup; turnActive: boolean }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className={`worklog-group ${open ? "is-open" : ""}`}>
+      <button
+        type="button"
+        className="worklog-row-trigger worklog-group-trigger"
+        aria-expanded={open}
+        onClick={() => setOpen(value => !value)}
+      >
+        <span className="worklog-row-icon">
+          <Icon name={groupIcon(group)} size={13} />
+        </span>
+        <span className="worklog-row-main">
+          <span className="worklog-row-title worklog-group-title">{group.summary}</span>
+        </span>
+        <span className="worklog-row-meta">
+          <span className="worklog-chevron">
+            <Icon name={open ? "down" : "right"} size={12} />
+          </span>
+        </span>
+      </button>
+      {open && (
+        <div className="worklog-group-body">
+          {group.items.map(item => (
+            <WorkLogRow key={item.id} item={item} defaultOpen={false} turnActive={turnActive} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function TaskActivity({ block }: { block: ReplyBlock }) {
   const [open, setOpen] = useState(block.active);
   const [showAll, setShowAll] = useState(false);
@@ -252,6 +295,7 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
     return item;
   });
   const timelineItems = collapseWorkLogItems(parsedItems.filter(item => item.kind !== "handoff"));
+  const displayEntries = groupWorkLogTimeline(timelineItems);
   const backgroundRunning = !block.active && timelineItems.some(i => i.status === "running");
   // Keep progress messages visible while commands and tool output stay folded.
   // The trailing assistant message is already rendered in the main reply bubble.
@@ -313,11 +357,11 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
           ? `${summaryParts.join(" · ")} · ${durationText}`
           : `过程记录 · ${durationText}`;
 
-  const canFoldOverflow = !block.active && !showAll && timelineItems.length > MAX_COMPACT_ITEMS;
-  const visibleItems = canFoldOverflow
-    ? timelineItems.slice(0, MAX_COMPACT_ITEMS)
-    : timelineItems;
-  const hiddenCount = timelineItems.length - visibleItems.length;
+  const canFoldOverflow = !block.active && !showAll && displayEntries.length > MAX_COMPACT_ITEMS;
+  const visibleEntries = canFoldOverflow
+    ? displayEntries.slice(0, MAX_COMPACT_ITEMS)
+    : displayEntries;
+  const hiddenCount = displayEntries.length - visibleEntries.length;
   const lastTimelineKey = activeStep
     ? `${activeStep.id}:${activeStep.status}:${activeStep.body?.length ?? 0}`
     : "";
@@ -392,11 +436,20 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
           className={`task-activity-items worklog-timeline ${liveScrollClasses}`.trim()}
           id={`activity-${block.id}`}
         >
-          {visibleItems.length > 0 ? (
+          {visibleEntries.length > 0 ? (
             <div className="worklog-list">
-              {visibleItems.map(item => (
-                <WorkLogRow key={item.id} item={item} defaultOpen={false} turnActive={block.active} />
-              ))}
+              {visibleEntries.map(entry =>
+                entry.type === "group" ? (
+                  <WorkLogGroupRow key={entry.id} group={entry} turnActive={block.active} />
+                ) : (
+                  <WorkLogRow
+                    key={entry.item.id}
+                    item={entry.item}
+                    defaultOpen={false}
+                    turnActive={block.active}
+                  />
+                ),
+              )}
               {hiddenCount > 0 && (
                 <button
                   type="button"
@@ -407,7 +460,7 @@ export default function TaskActivity({ block }: { block: ReplyBlock }) {
                   <Icon name="down" size={12} />
                 </button>
               )}
-              {!block.active && showAll && timelineItems.length > MAX_COMPACT_ITEMS && (
+              {!block.active && showAll && displayEntries.length > MAX_COMPACT_ITEMS && (
                 <button
                   type="button"
                   className="worklog-more-btn"

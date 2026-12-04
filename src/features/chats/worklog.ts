@@ -875,6 +875,83 @@ function extractAssignmentDisplay(text: string): { summary: string; rawBody?: st
   };
 }
 
+export interface WorkLogGroup {
+  type: "group";
+  id: string;
+  summary: string;
+  items: WorkLogItem[];
+  reads: number;
+  searches: number;
+  commands: number;
+}
+
+export type WorkLogTimelineEntry =
+  | { type: "item"; item: WorkLogItem }
+  | WorkLogGroup;
+
+function isGroupableExplorationItem(item: WorkLogItem): boolean {
+  if (item.kind !== "file_read" && item.kind !== "search" && item.kind !== "command") {
+    return false;
+  }
+  if (item.status === "failed" || item.status === "running") {
+    return false;
+  }
+  if (item.exitCode !== undefined && item.exitCode !== 0) {
+    return false;
+  }
+  return true;
+}
+
+function buildExplorationGroup(items: WorkLogItem[]): WorkLogGroup {
+  const reads = items
+    .filter(item => item.kind === "file_read")
+    .reduce((sum, item) => sum + (item.count ?? 1), 0);
+  const searches = items.filter(item => item.kind === "search").length;
+  const commands = items.filter(item => item.kind === "command").length;
+  const parts = [
+    reads ? `读取 ${reads} 个文件` : "",
+    searches ? `${searches} 次搜索` : "",
+    commands ? `执行 ${commands} 次命令` : "",
+  ].filter(Boolean);
+
+  return {
+    type: "group",
+    id: `group:${items[0].id}`,
+    summary: parts.join("、"),
+    items,
+    reads,
+    searches,
+    commands,
+  };
+}
+
+export function groupWorkLogTimeline(items: WorkLogItem[]): WorkLogTimelineEntry[] {
+  const entries: WorkLogTimelineEntry[] = [];
+  let buffer: WorkLogItem[] = [];
+
+  const flush = () => {
+    if (buffer.length === 0) return;
+    if (buffer.length === 1) {
+      entries.push({ type: "item", item: buffer[0] });
+    } else {
+      entries.push(buildExplorationGroup(buffer));
+    }
+    buffer = [];
+  };
+
+  for (const item of items) {
+    if (isGroupableExplorationItem(item)) {
+      buffer.push(item);
+      continue;
+    }
+    flush();
+    entries.push({ type: "item", item });
+  }
+  flush();
+
+  return entries;
+}
+
 export function collapseWorkLogItems(items: WorkLogItem[]): WorkLogItem[] {
   const result: WorkLogItem[] = [];
   for (const item of items) {

@@ -10,7 +10,9 @@ const server = await createServer({
 });
 after(() => server.close());
 
-const { parseWorkLogItem } = await server.ssrLoadModule("/src/features/chats/worklog.ts");
+const { parseWorkLogItem, collapseWorkLogItems, groupWorkLogTimeline } = await server.ssrLoadModule(
+  "/src/features/chats/worklog.ts",
+);
 
 const toolMessage = (id, payload, agent = "claude") => ({
   id,
@@ -195,4 +197,77 @@ test("preserves Gemini ACP JSON parsing behavior", () => {
   assert.equal(gemini.title, "src/main.ts");
   assert.equal(gemini.subtitle, "L10");
   assert.equal(gemini.status, "succeeded");
+});
+
+test("groups adjacent completed read-only exploration items while keeping notes, edits, failures, and running steps visible", () => {
+  const mk = (id, kind, overrides = {}) => ({
+    id,
+    kind,
+    title: id,
+    status: "succeeded",
+    createdAt: "2026-12-03T12:00:00Z",
+    ...overrides,
+  });
+
+  const collapsed = collapseWorkLogItems([
+    mk("n1", "note", { status: "neutral", body: "先检查差异" }),
+    mk("c1", "command"),
+    mk("r1", "file_read", { title: "src/a.ts" }),
+    mk("r2", "file_read", { title: "src/a.ts" }),
+    mk("s1", "search"),
+    mk("n2", "note", { status: "neutral", body: "准备修改文件" }),
+    mk("r3", "file_read", { title: "src/b.ts" }),
+    mk("e1", "file_change"),
+    mk("c2", "command"),
+    mk("c3", "command", { status: "failed", exitCode: 1 }),
+    mk("c4", "command"),
+    mk("c5", "command"),
+    mk("c6", "command", { status: "running" }),
+  ]);
+
+  const entries = groupWorkLogTimeline(collapsed);
+
+  // Expected sequence:
+  // 0: note n1
+  // 1: group (c1 + r1/r2 merged count=2 + s1) -> "读取 2 个文件、1 次搜索、执行 1 次命令"
+  // 2: note n2
+  // 3: single file_read r3 (not grouped because length === 1)
+  // 4: file_change e1
+  // 5: single command c2 (not grouped because c3 failed)
+  // 6: failed command c3
+  // 7: group (c4 + c5) -> "执行 2 次命令"
+  // 8: running command c6
+  assert.equal(entries.length, 9);
+  assert.equal(entries[0].type, "item");
+  assert.equal(entries[0].item.id, "n1");
+
+  assert.equal(entries[1].type, "group");
+  assert.equal(entries[1].id, "group:c1");
+  assert.equal(entries[1].reads, 2);
+  assert.equal(entries[1].searches, 1);
+  assert.equal(entries[1].commands, 1);
+  assert.equal(entries[1].summary, "读取 2 个文件、1 次搜索、执行 1 次命令");
+  assert.equal(entries[1].items.length, 3);
+
+  assert.equal(entries[2].type, "item");
+  assert.equal(entries[2].item.id, "n2");
+
+  assert.equal(entries[3].type, "item");
+  assert.equal(entries[3].item.id, "r3");
+
+  assert.equal(entries[4].type, "item");
+  assert.equal(entries[4].item.id, "e1");
+
+  assert.equal(entries[5].type, "item");
+  assert.equal(entries[5].item.id, "c2");
+
+  assert.equal(entries[6].type, "item");
+  assert.equal(entries[6].item.id, "c3");
+
+  assert.equal(entries[7].type, "group");
+  assert.equal(entries[7].id, "group:c4");
+  assert.equal(entries[7].summary, "执行 2 次命令");
+
+  assert.equal(entries[8].type, "item");
+  assert.equal(entries[8].item.id, "c6");
 });
