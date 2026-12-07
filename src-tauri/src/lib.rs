@@ -21,7 +21,10 @@ mod images;
 mod lifecycle;
 mod local_files;
 mod model_defaults;
+mod notification_activation;
 mod notifications;
+#[cfg(target_os = "macos")]
+mod notifications_macos;
 mod pairing;
 mod private_sessions;
 mod process;
@@ -40,9 +43,17 @@ use tauri::Manager;
 
 pub fn run() {
     tauri::Builder::default()
+        .manage(notification_activation::PendingActivation::default())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            lifecycle::show_main_window(app);
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             events::init(app.handle().clone());
+            notification_activation::init(app.handle());
+            #[cfg(target_os = "macos")]
+            notifications_macos::init();
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             app.manage(lifecycle::Lifecycle::acquire(&data_dir)?);
@@ -231,7 +242,9 @@ pub fn run() {
             wiki::wiki_archive_note,
             notifications::notification_settings_get,
             notifications::notification_settings_set,
-            notifications::notification_test
+            notifications::notification_test,
+            notification_activation::notification_take_activation,
+            notification_activation::notification_resolve_target
         ])
         .build(tauri::generate_context!())
         .expect("AgentCrew 启动失败，请检查本地数据目录和桌面运行环境")

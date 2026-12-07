@@ -16,5 +16,6 @@
       "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data:; connect-src ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420"
     }
   },
+  "plugins": { "deep-link": { "desktop": { "schemes": ["agentcrew"] } } },
   "bundle": { "active": true, "targets": ["nsis"], "icon": ["icons/icon.ico"] }
 }

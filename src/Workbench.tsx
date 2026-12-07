@@ -7,6 +7,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { addProject, getAppInfo, listProjects, type AppInfo, type Project } from "./features/projects/api";
 import { useAgents, loadAgents, refreshAgents, autoDiscoverAgents, agentName, clock, desktop, emptySnapshot, getGroups, getGroupSessions, getPrivateSessions, getProjectSessions, getSnapshot, probeAgent, running, saveGroupSession, savePrivateSession, saveProjectSession, type Agent, type DiscoveryItem, type Group, type GroupSession, type PrivateSession, type ProjectSession, type Probe, type Scope, type Snapshot } from "./features/chats/api";
 import { applyStreamDeltas, mergeSnapshotWithLiveStream, subscribeNotifications, subscribeRealtimeEvents, type CoalescedSync, type StreamDelta } from "./features/chats/events";
+import { subscribeNotificationActivation, type NotificationActivation, type NotificationTarget } from "./features/chats/notificationActivation";
 import { discardSessionDraft } from "./features/chats/ChatStage";
 import { formatReplyPreview } from "./features/chats/replyPreview";
 import { clearSessionOverrides, transferDraftOverrides } from "./features/chats/modelDefaults";
@@ -471,6 +472,62 @@ export default function Workbench() {
     setGitOpen(false);
     showAllChats();
   }
+  const notificationOpener = useRef<(activation: NotificationActivation) => Promise<void>>(async () => {});
+  notificationOpener.current = async ({ conversation_id }) => {
+    if (!conversation_id) return; // Test notifications only bring the window forward.
+    const target = await invoke<NotificationTarget>("notification_resolve_target", { conversationId: conversation_id });
+    if (target.kind === "group") {
+      const [nextGroups, sessions] = await Promise.all([getGroups(), getGroupSessions(target.owner_id)]);
+      const session = sessions.find(item => item.id === target.conversation_id);
+      if (!session || !nextGroups.some(item => item.id === target.owner_id)) throw new Error("通知对应的群聊已删除或不存在。");
+      groupSessionsRevisions.current[target.owner_id] = (groupSessionsRevisions.current[target.owner_id] ?? 0) + 1;
+      setGroups(nextGroups);
+      setGroupSessionsByGroup(current => ({ ...current, [target.owner_id]: sessions }));
+      setGroupQuery("");
+      setGroupOnlyRunning(false);
+      setGroupShowArchived(session.archived);
+      toggleGroupExpanded(target.owner_id, true);
+      openGroup(target.owner_id);
+      selectSession(session);
+    } else if (target.kind === "project") {
+      const [nextProjects, sessions] = await Promise.all([listProjects(), getProjectSessions(target.owner_id)]);
+      const session = sessions.find(item => item.id === target.conversation_id);
+      if (!session || !nextProjects.some(item => item.id === target.owner_id)) throw new Error("通知对应的项目会话已删除或不存在。");
+      projectSessionsRevisions.current[target.owner_id] = (projectSessionsRevisions.current[target.owner_id] ?? 0) + 1;
+      setProjects(nextProjects);
+      setProjectSessionsByProject(current => ({ ...current, [target.owner_id]: sessions }));
+      setProjectOnlyRunning(false);
+      setProjectShowArchived(session.archived);
+      toggleProjectExpanded(target.owner_id, true);
+      setMode("projects");
+      setRail("projects");
+      setSelection({ kind: "project", id: target.owner_id });
+      selectProjectSession(session);
+    } else {
+      const sessions = await getPrivateSessions(target.owner_id);
+      const session = sessions.find(item => item.id === target.conversation_id);
+      if (!session) throw new Error("通知对应的会话已删除或不存在。");
+      privateSessionsRevision.current += 1;
+      setPrivateSessionsOwner(target.owner_id);
+      setPrivateSessions(sessions);
+      selectAgent(target.owner_id);
+      selectPrivateSession(session);
+    }
+    setSettings(false);
+    setGitOpen(false);
+    setSchedulesOpen(false);
+    setGroupHub(false);
+    setDraftTarget(null);
+    setTab("chats");
+  };
+  useEffect(() => {
+    if (!desktop || loading || !agentsLoaded) return;
+    return subscribeNotificationActivation(
+      activation => notificationOpener.current(activation),
+      cause => setError(String(cause)),
+    );
+  }, [loading, agentsLoaded]);
+
   async function addProjectPath(path: string): Promise<Project | null> {
     if (!desktop) return null;
     try {

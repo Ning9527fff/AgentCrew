@@ -291,7 +291,7 @@ fn dispatch(
         kind: kind.to_owned(),
         title: title.clone(),
         body: body.clone(),
-        conversation_id,
+        conversation_id: conversation_id.clone(),
         agent,
     });
 
@@ -305,7 +305,7 @@ fn dispatch(
         return;
     }
 
-    send_os_notification_async(title, body, play_sound);
+    send_os_notification_async(title, body, play_sound, conversation_id);
 }
 
 pub fn notify_turn_finished(
@@ -505,39 +505,23 @@ pub fn send_test_notification(store: &Store) -> Result<(), String> {
     Ok(())
 }
 
-fn send_os_notification_async(title: String, body: String, play_sound: bool) {
+fn send_os_notification_async(
+    title: String,
+    body: String,
+    play_sound: bool,
+    conversation_id: Option<String>,
+) {
     std::thread::spawn(move || {
-        send_os_notification(&title, &body, play_sound);
+        send_os_notification(&title, &body, play_sound, conversation_id.as_deref());
     });
 }
 
 #[cfg(target_os = "macos")]
-fn escape_applescript_string(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', " ")
-        .replace('\r', " ")
+fn send_os_notification(title: &str, body: &str, play_sound: bool, conversation_id: Option<&str>) {
+    crate::notifications_macos::send(title, body, play_sound, conversation_id);
 }
 
-#[cfg(target_os = "macos")]
-fn send_os_notification(title: &str, body: &str, play_sound: bool) {
-    let escaped_title = escape_applescript_string(title);
-    let escaped_body = escape_applescript_string(body);
-    let script = if play_sound {
-        format!(
-            "display notification \"{escaped_body}\" with title \"{escaped_title}\" sound name \"Glass\""
-        )
-    } else {
-        format!("display notification \"{escaped_body}\" with title \"{escaped_title}\"")
-    };
-    let _ = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn escape_xml(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -546,11 +530,18 @@ fn escape_xml(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-#[cfg(target_os = "windows")]
-fn send_os_notification(title: &str, body: &str, play_sound: bool) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+#[cfg(any(target_os = "windows", test))]
+fn windows_notification_script(
+    title: &str,
+    body: &str,
+    play_sound: bool,
+    conversation_id: Option<&str>,
+    app_id: &str,
+) -> String {
+    let launch = escape_xml(&crate::notification_activation::notification_url(
+        conversation_id,
+    ));
+    let app_id = app_id.replace('\'', "''");
     let xml_title = escape_xml(title);
     let xml_body = escape_xml(body);
     let audio_node = if play_sound {
@@ -558,24 +549,58 @@ fn send_os_notification(title: &str, body: &str, play_sound: bool) {
     } else {
         "<audio silent=\"true\"/>"
     };
-    let script = format!(
+    format!(
         "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
          [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
          $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-         $xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\"><text>{xml_title}</text><text>{xml_body}</text></binding></visual>{audio_node}</toast>'); \
+         $xml.LoadXml('<toast activationType=\"protocol\" launch=\"{launch}\"><visual><binding template=\"ToastGeneric\"><text>{xml_title}</text><text>{xml_body}</text></binding></visual>{audio_node}</toast>'); \
          $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('AgentCrew').Show($toast);"
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{app_id}').Show($toast);"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn send_os_notification(title: &str, body: &str, play_sound: bool, conversation_id: Option<&str>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Some(app) = events::app_handle() else {
+        return;
+    };
+    let script = windows_notification_script(
+        title,
+        body,
+        play_sound,
+        conversation_id,
+        &app.config().identifier,
     );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+    match std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .output()
+    {
+        Ok(output) if !output.status.success() => eprintln!(
+            "发送 Windows 通知失败: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(error) => eprintln!("启动 Windows 通知失败: {error}"),
+        _ => {}
+    }
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn send_os_notification(title: &str, body: &str, _play_sound: bool) {
+fn send_os_notification(
+    title: &str,
+    body: &str,
+    _play_sound: bool,
+    _conversation_id: Option<&str>,
+) {
     let _ = std::process::Command::new("notify-send")
         .args([title, body])
         .stdout(std::process::Stdio::null())
@@ -682,16 +707,36 @@ mod tests {
         ));
         // Sound cooldown prevents overlapping sound clipping.
         assert!(claim_sound_slot(&mut state, t0));
-        assert!(!claim_sound_slot(&mut state, t0 + Duration::from_millis(500)));
-        assert!(claim_sound_slot(&mut state, t0 + Duration::from_millis(2000)));
+        assert!(!claim_sound_slot(
+            &mut state,
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(claim_sound_slot(
+            &mut state,
+            t0 + Duration::from_millis(2000)
+        ));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn escapes_applescript_quotes_and_newlines() {
-        assert_eq!(
-            escape_applescript_string("hello \"world\"\nline2"),
-            "hello \\\"world\\\" line2"
+    fn windows_toast_uses_protocol_activation_and_escapes_content() {
+        let script = windows_notification_script(
+            "O'Brien <done>",
+            "A&B \"ok\"",
+            false,
+            Some("session & /?#'"),
+            "local.agentcrew.desktop",
         );
+        assert!(script.contains("activationType=\"protocol\""));
+        assert!(script.contains(
+            "launch=\"agentcrew://notification?conversation_id=session+%26+%2F%3F%23%27\""
+        ));
+        assert!(script.contains("O&apos;Brien &lt;done&gt;"));
+        assert!(script.contains("A&amp;B &quot;ok&quot;"));
+        assert!(script.contains("<audio silent=\"true\"/>"));
+        assert!(script.contains("CreateToastNotifier('local.agentcrew.desktop')"));
+        let test =
+            windows_notification_script("Test", "Body", true, None, "local.agentcrew.desktop");
+        assert!(test.contains("launch=\"agentcrew://notification\""));
+        assert!(!test.contains("<audio"));
     }
 }
