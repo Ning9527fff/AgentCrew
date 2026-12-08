@@ -10,13 +10,14 @@ pub fn save(
     effort: Option<&str>,
 ) -> Result<(), String> {
     let Some(effort) = effort else { return Ok(()) };
+    // Codex and Claude levels come from each runtime's own model catalog, so only the shape is
+    // checked here (Codex also re-validates against the catalog at send time).
+    let well_formed = !effort.is_empty()
+        && effort.len() <= 32
+        && effort.bytes().all(|b| b.is_ascii_lowercase());
     let valid = match agent {
-        "codex" => matches!(
-            effort,
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-        ),
+        "codex" | "claude" => well_formed,
         "deepseek" => matches!(effort, "off" | "low" | "high" | "max"),
-        "claude" => matches!(effort, "off" | "low" | "medium" | "high" | "xhigh" | "max"),
         _ => false,
     };
     if !valid || model.is_empty() {
@@ -64,7 +65,9 @@ mod tests {
         save(&store, "chat", "claude", "opus", Some("off")).unwrap();
         save(&store, "chat", "claude", "sonnet", Some("low")).unwrap();
         assert!(save(&store, "chat", "deepseek", "model", Some("medium")).is_err());
-        assert!(save(&store, "chat", "claude", "opus", Some("ultra")).is_err());
+        assert!(save(&store, "chat", "claude", "opus", Some("Ultra!")).is_err());
+        save(&store, "chat", "claude", "opus", Some("xhigh")).unwrap();
+        save(&store, "chat", "claude", "opus", Some("off")).unwrap();
         let store = Store::open(path).unwrap();
         assert_eq!(
             read(&store, "chat", "deepseek", "model")

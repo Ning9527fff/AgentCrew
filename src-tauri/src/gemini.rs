@@ -1299,6 +1299,7 @@ impl Runtime {
                 usage_inp,
                 usage_out,
                 usage_cached,
+                0,
                 usage_status,
             );
             let _ = set_status(

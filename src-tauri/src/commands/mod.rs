@@ -129,11 +129,17 @@ pub async fn project_rename(id: String, name: Option<String>, store: State<'_, S
 }
 
 #[tauri::command]
-pub async fn project_remove(id: String, store: State<'_, Store>) -> Result<(), String> {
-    let path = store.path.clone();
-    tauri::async_runtime::spawn_blocking(move || Store { path }.remove_project(&id))
-        .await
-        .map_err(|error| error.to_string())?
+pub async fn project_remove(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<crate::deepseek::ExecutionGate>();
+        let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+        let store = app.state::<Store>();
+        Store { path: store.path.clone() }.remove_project(&id)?;
+        crate::events::emit_dev_sync();
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

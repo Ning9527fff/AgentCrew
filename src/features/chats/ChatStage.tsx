@@ -12,6 +12,8 @@ import TurnDiffDrawer, { type FilePreviewTarget, type TurnDiffOption } from "./T
 import TurnTimeline from "./TurnTimeline";
 import { buildTimelineTurns } from "./turn-timeline";
 import { isDelegationReceipt, parseDelegationReceipt, replyBlocks, timestamp, type ReplyBlock } from "./activity";
+import { restoreUserDraft } from "./user-message";
+import { isImeKeyEvent } from "./ime";
 import ProjectAgentPicker from "./ProjectAgentPicker";
 import ModelConfigPopover from "./ModelConfigPopover";
 import ContextMeter from "./ContextMeter";
@@ -797,6 +799,32 @@ export default function ChatStage(p: Props) {
     () => snapshot.approvals.filter(item => item.method !== "item/tool/requestUserInput"),
     [snapshot.approvals],
   );
+  // 最新一轮若被用户中止，在对应的用户消息下提供“重新编辑”。
+  const cancelledUserMessageId = useMemo(() => {
+    if (busy) return null;
+    let lastUserId: string | null = null;
+    let cancelled = false;
+    for (const m of visibleMessages) {
+      if (m.role === "user" && !isDelegationReceipt(m)) { lastUserId = m.id; cancelled = false; continue; }
+      if (lastUserId && m.role === "assistant" && !m.active && m.outcome === "cancelled") cancelled = true;
+    }
+    return cancelled ? lastUserId : null;
+  }, [visibleMessages, busy]);
+  function reeditMessage(message: Message) {
+    if (text.trim() || files.length) {
+      notify("输入框里已有内容，请先发送或清空后再重新编辑");
+      return;
+    }
+    const restored = restoreUserDraft(message.text);
+    setText(restored.text);
+    setFiles([]);
+    setReply(restored.reply);
+    if (restored.droppedAttachments) notify("原消息的图片或附件未恢复，请重新添加");
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(restored.text.length, restored.text.length);
+    });
+  }
   const hasMessages = visibleMessages.length > 0;
   const providerWorking = running(snapshot.session?.status);
   const attention = !!task?.members?.some(member => member.error) || !!error || !!snapshot.session?.error || !!probe?.sidebar_warning || !!task && ["blocked", "interrupted"].includes(task.status);
@@ -1234,6 +1262,12 @@ export default function ChatStage(p: Props) {
                   {!isUser && <TaskActivity block={message} />}
                   {bodyNode && (isUser ? <CollapsibleUserBubble text={message.text.trimEnd()}>{bodyNode}</CollapsibleUserBubble> : <div className="message-bubble">{bodyNode}</div>)}
                   {!isUser && message.turnDiff && <TurnDiffCard summary={message.turnDiff} active={panel === "diff" && diffTurnId === message.id} activeFile={panel === "diff" && diffTurnId === message.id ? diffFile : null} onViewDiff={filePath => openTurnDiff(message.id, filePath)} onNotify={notify} onReverted={() => setDiffRefresh(v => v + 1)} />}
+                  {isUser && message.id === cancelledUserMessageId && (
+                    <div className="message-retract-note" role="status">
+                      <span>已中止这条消息的回复</span>
+                      <button type="button" className="message-retract-action" onClick={() => reeditMessage(message)}>重新编辑</button>
+                    </div>
+                  )}
                   {(isUser || (isSingleChat && (!message.active || !!message.text))) && (
                     <div className={`message-footer${isUser ? " is-outgoing" : ""}`}>
                       {actionButtons}
@@ -1416,7 +1450,7 @@ export default function ChatStage(p: Props) {
               </div>
             )}
             <textarea id="chat-input" ref={input} value={text} onChange={editText} onPaste={handlePaste} onScroll={event => { if (highlight.current) { highlight.current.scrollTop = event.currentTarget.scrollTop; highlight.current.scrollLeft = event.currentTarget.scrollLeft; } }} onSelect={event => updateCommands(event.currentTarget.value, event.currentTarget.selectionStart, { fromSelect: true })} placeholder={agentUnavailable ? agentUnavailableText : p.session?.archived ? "恢复会话后可继续讨论" : editingQueueId ? "修改排队消息内容，Enter 保存，Esc 取消…" : group ? "在这个会话里继续讨论，输入 / 调用技能，或 @ 指定成员…" : busy ? (canSteer ? "执行中继续输入，Enter 加入排队，或在上方点击 ↵ 纠偏（⌘Enter 直接纠偏）…" : "执行中也可继续输入，发送后自动排队等待…") : "把想法写下来，输入 / 调用技能，支持粘贴或拖拽图片与文件…"} aria-expanded={skillsOpen} aria-controls={skillsOpen ? "skill-suggestions" : undefined} aria-activedescendant={skillsOpen && skillItems.length ? `skill-option-${Math.min(skillIndex, skillItems.length - 1)}` : undefined} disabled={composingBlocked} maxLength={25000} rows={1} onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return;
+            if (isImeKeyEvent(event.nativeEvent)) return;
             if (event.key === "Backspace" && !skillsOpen && !event.metaKey && !event.ctrlKey && !event.altKey) {
               const field = event.currentTarget;
               const removed = deleteSkillTokenAtCursor(text, field.selectionStart, field.selectionEnd);

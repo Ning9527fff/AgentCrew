@@ -6,7 +6,9 @@ export interface MentionSegment {
 }
 
 export function activeMention(text: string, cursor: number) {
-  const match = text.slice(0, cursor).match(/(?:^|[\s，。！？、：；（(])@([^\s@]*)$/i);
+  // `@` 前有任何文字（中文、英文、数字）都应弹出菜单；仅排除连续的 `@` 和被转义的 `\\@`。
+  // 邮箱如 `mail@example` 不会真正弹出：`example` 匹配不到成员时菜单为空，不显示。
+  const match = text.slice(0, cursor).match(/(?:^|[^@\\])@([^\s@]*)$/);
   return match ? { start: cursor - match[1].length - 1, query: match[1].toLowerCase() } : null;
 }
 

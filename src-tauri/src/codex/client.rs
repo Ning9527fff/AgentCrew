@@ -573,6 +573,7 @@ impl Client {
                         live.input_tokens,
                         live.output_tokens,
                         live.cached_tokens,
+                        live.context_window.unwrap_or(0),
                         status,
                     );
                     crate::events::emit_sync(&["snapshot"], Some(&conv_id), None, None);

@@ -20,7 +20,13 @@ test("opens mentions after a previous member, body text and a newline", () => {
     assert.equal(text[match.start], "@");
     assert.equal(match.query, text.slice(match.start + 1).toLowerCase());
   }
-  assert.equal(activeMention("mail@example", 12), null);
+  for (const text of ["你好@", "请@De", "帮我看看@", "hello@", "abc123@Co", "a_b@", "第1行@"]) {
+    const match = activeMention(text, text.length);
+    assert.ok(match, `${text} 紧跟中文也应打开菜单`);
+    assert.equal(text[match.start], "@");
+  }
+  assert.equal(activeMention("a@@b", 4), null);
+  assert.equal(activeMention("a\\@b", 4), null);
   assert.equal(activeMention("@Codex 正文", 9), null);
 });
 

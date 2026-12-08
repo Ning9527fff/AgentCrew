@@ -229,6 +229,9 @@ button { -webkit-tap-highlight-color: transparent; }
 .message-row:hover .message-footer, .message-row:focus-within .message-footer, .message-footer:has(.is-copied) { opacity: 1; }
 .message-footer .message-actions { opacity: 1; margin: 0; order: 0; }
 .message-footer time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; }
+.message-retract-note { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.message-retract-action { padding: 0; border: none; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+.message-retract-action:hover { text-decoration: underline; }
 .message-meta { display: flex; align-items: center; min-height: 24px; gap: 8px; margin-bottom: 5px; font-size: 13px; color: #475569; }
 .message-meta > strong { color: #0f172a; font-size: 14px; font-weight: 600; }
 .agent-label { background: #e0e7ff; color: #4338ca; border-radius: 4px; padding: 2px 5px; font-size: 13px; }
@@ -1066,13 +1069,19 @@ button { -webkit-tap-highlight-color: transparent; }
   background: #ffffff;
   color: #0f172a;
   box-shadow: 0 20px 50px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.05);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: min(520px, calc(100vh - 96px));
   display: none;
   flex-direction: column;
 }
 .model-config-popover:popover-open {
   display: flex;
+}
+/* 内容超出 max-height 时由弹层整体滚动，各分区不再被压缩而互相遮挡。 */
+.model-config-popover > * {
+  flex-shrink: 0;
 }
 
 .mcp-member-tabs {
@@ -1120,8 +1129,6 @@ button { -webkit-tap-highlight-color: transparent; }
 .mcp-models-section {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  flex: 1;
 }
 .mcp-section-header {
   display: flex;

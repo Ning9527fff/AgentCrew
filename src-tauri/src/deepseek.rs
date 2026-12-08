@@ -110,11 +110,15 @@ impl Installation {
     fn models(&self, store: &Store) -> Reply {
         let script = runtime_dir(store)?.join("catalog.cjs");
         std::fs::write(&script, include_str!("deepseek_catalog.cjs")).map_err(|e| e.to_string())?;
+        let providers = providers_file(store)?;
+        let _ = std::fs::remove_file(&providers);
         let output = command(&self.executable)
             .env("ELECTRON_RUN_AS_NODE", "1")
             .arg("--expose-internals")
             .arg(script)
             .arg(&self.resources)
+            .arg(&providers)
+            .arg(dsh_home()?)
             .bounded_output()
             .map_err(|_| "读取 Harness 模型目录失败")?;
         if !output.status.success() {
@@ -127,6 +131,38 @@ impl Installation {
         }
         Ok(models)
     }
+}
+
+fn dsh_home() -> Result<PathBuf, String> {
+    std::env::var_os("DSH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|p| PathBuf::from(p).join(".dsh")))
+        .ok_or_else(|| "找不到 Harness 配置目录".to_owned())
+}
+
+fn providers_file(store: &Store) -> Result<PathBuf, String> {
+    Ok(runtime_dir(store)?.join("pi-providers.json"))
+}
+
+/// Extra `llm-pi-ai` routes declared in the user's desktop profile, as saved by the last catalog read.
+fn extra_providers(store: &Store) -> Value {
+    providers_file(store)
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+        .unwrap_or(Value::Null)
+}
+
+/// Maps a catalog model id to the Harness route and the id sent on the wire. Catalog ids of extra
+/// routes look like `<route>:<model>`; everything else stays on the DeepSeek route.
+fn route_for(providers: &Value, model: &str) -> (String, String) {
+    if let Some((route, wire)) = model.split_once(':') {
+        if providers.get(route).is_some() {
+            return (route.to_owned(), wire.to_owned());
+        }
+    }
+    ("deepseek-official".to_owned(), model.to_owned())
 }
 
 fn runtime_dir(store: &Store) -> Result<PathBuf, String> {
@@ -183,11 +219,15 @@ impl Client {
             std::fs::write(&stream_plugin, include_str!("deepseek_stream_plugin.cjs")).map_err(|e| e.to_string())?;
             format!("{runtime_patch}- insert:\n    - id: ai-gent-stream\n      name: {}\n", serde_json::to_string(&stream_plugin.to_string_lossy()).map_err(|e| e.to_string())?)
         };
+        let providers = extra_providers(store);
+        let runtime_patch = if providers.is_null() {
+            runtime_patch
+        } else {
+            // JSON is valid YAML, so the routes are embedded verbatim. Only `apiKeyEnv` references are included.
+            format!("{runtime_patch}- id: llm-pi-ai\n  config:\n    providers: {providers}\n")
+        };
         std::fs::write(&patch, runtime_patch).map_err(|e| e.to_string())?;
-        let home = std::env::var_os("DSH_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")).map(|p| PathBuf::from(p).join(".dsh")))
-            .ok_or("找不到 Harness 配置目录")?;
+        let home = dsh_home()?;
         let mut cmd = install.launch();
         cmd.args(["--profile", PROFILE]);
         if !home
@@ -258,7 +298,8 @@ impl Client {
                 client.disconnect("DeepSeek 连接已断开，未完成任务的结果未知。");
             }
         });
-        let mut params = json!({"cwd":workspace,"provider":"deepseek-official","model":model});
+        let (route, wire_model) = route_for(&providers, model);
+        let mut params = json!({"cwd":workspace,"provider":route,"model":wire_model});
         if let Some(effort) = effort {
             params["reasoningEffort"] = json!(effort);
         }
@@ -490,6 +531,7 @@ impl Client {
                         inp,
                         out,
                         cached,
+                        0,
                         if reason == "completed" {
                             "completed"
                         } else {
@@ -1008,6 +1050,16 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_routes_resolve_by_prefix_and_default_to_deepseek() {
+        let providers = json!({"gemini":{"models":[]}});
+        assert_eq!(route_for(&providers, "gemini:skywalk-gemini/gemini-4-argon"), ("gemini".into(), "skywalk-gemini/gemini-4-argon".into()));
+        assert_eq!(route_for(&providers, "deepseek-flash"), ("deepseek-official".into(), "deepseek-flash".into()));
+        // An unknown prefix is not a route: the id is passed through unchanged.
+        assert_eq!(route_for(&providers, "other:model"), ("deepseek-official".into(), "other:model".into()));
+        assert_eq!(route_for(&Value::Null, "gemini:x"), ("deepseek-official".into(), "gemini:x".into()));
+    }
 
     #[cfg(windows)]
     fn confined_shell(temp: &Path, script: &str) -> (Command, PathBuf) {

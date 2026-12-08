@@ -59,7 +59,7 @@ fn ensure_default_project_session(store: &Store, project_id: &str) -> Result<Str
     Ok(primary_root)
 }
 
-fn session_busy(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, String> {
+pub(crate) fn session_busy(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, String> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
          OR EXISTS(SELECT 1 FROM claude_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))

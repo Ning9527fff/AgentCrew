@@ -306,3 +306,33 @@ export function tokenizeUserText(
 
   return tokens;
 }
+
+export interface RestoredUserDraft {
+  text: string;
+  reply: { author: string; text: string } | null;
+  /** 原消息带有图片或附件，这些无法随文本一起还原。 */
+  droppedAttachments: boolean;
+}
+
+const ATTACHMENT_LINE_RE = /^附件：.+（[^（）]+）[ \t]*$/gm;
+
+/** 把已发送的用户消息还原成输入框草稿：取回正文与引用，去掉图片和附件标记。 */
+export function restoreUserDraft(source: string): RestoredUserDraft {
+  let rest = source;
+  let reply: RestoredUserDraft["reply"] = null;
+  const replyMatch = rest.match(REPLY_PREFIX_RE);
+  if (replyMatch) {
+    const label = replyMatch[1].replace(/^回复\s*/, "");
+    const split = label.indexOf("：");
+    reply = split >= 0
+      ? { author: label.slice(0, split), text: label.slice(split + 1) }
+      : { author: label, text: "" };
+    rest = rest.slice(replyMatch[0].length);
+  }
+  LOCAL_MEDIA_RE.lastIndex = 0;
+  const withoutMedia = rest.replace(LOCAL_MEDIA_RE, "");
+  const withoutAttachments = withoutMedia.replace(ATTACHMENT_LINE_RE, "");
+  const droppedAttachments = withoutAttachments !== rest;
+  const text = withoutAttachments.replace(/(?:\r?\n){3,}/g, "\n\n").trim();
+  return { text, reply, droppedAttachments };
+}

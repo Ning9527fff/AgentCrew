@@ -822,6 +822,7 @@ impl Runtime {
                             in_tok,
                             out_tok,
                             cached_tok,
+                            0,
                             "completed",
                         );
                     }

@@ -11,6 +11,7 @@ mod commands;
 mod context_governance;
 mod deepseek;
 mod delegation;
+mod dev_workflow;
 mod events;
 mod gemini;
 mod git;
@@ -244,7 +245,19 @@ pub fn run() {
             notifications::notification_settings_set,
             notifications::notification_test,
             notification_activation::notification_take_activation,
-            notification_activation::notification_resolve_target
+            notification_activation::notification_resolve_target,
+            dev_workflow::dev_project_list,
+            dev_workflow::dev_project_add,
+            dev_workflow::dev_session_list,
+            dev_workflow::dev_session_role_plan,
+            dev_workflow::dev_session_create,
+            dev_workflow::dev_session_update,
+            dev_workflow::dev_workflow_preview,
+            dev_workflow::dev_workflow_materialize,
+            dev_workflow::dev_project_archive,
+            dev_workflow::dev_project_restore,
+            dev_workflow::dev_workflow_artifact_list,
+            dev_workflow::dev_workflow_artifact_read
         ])
         .build(tauri::generate_context!())
         .expect("AgentCrew 启动失败，请检查本地数据目录和桌面运行环境")

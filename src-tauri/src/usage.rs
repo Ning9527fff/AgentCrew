@@ -102,6 +102,7 @@ pub fn record(
     input_tokens: i64,
     output_tokens: i64,
     cached_tokens: i64,
+    context_window: i64,
     status: &str,
 ) {
     let Ok(connection) = (Store {
@@ -119,8 +120,8 @@ pub fn record(
         cached_tokens,
     );
     let _ = connection.execute(
-        "INSERT INTO usage_records(id, agent_id, provider_kind, model, conversation_id, scope_kind, input_tokens, output_tokens, cached_tokens, cost_usd, status, created_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO usage_records(id, agent_id, provider_kind, model, conversation_id, scope_kind, input_tokens, output_tokens, cached_tokens, cost_usd, status, created_at, context_window)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             uuid::Uuid::new_v4().to_string(),
             agent_id,
@@ -134,6 +135,7 @@ pub fn record(
             cost_usd,
             status,
             now_unix(),
+            context_window.max(0),
         ],
     );
 }
@@ -598,6 +600,9 @@ pub fn dashboard(store: &Store, codex_rt: &codex::Runtime, days: u32) -> Result<
     }))
 }
 
+/// Last-resort guess used only when the runtime has never reported a context window for this
+/// model. Real values come from the runtime itself (Codex `modelContextWindow`, Claude
+/// `modelUsage.<model>.contextWindow`) and are persisted in `usage_records.context_window`.
 pub fn estimate_context_window(provider_kind: &str, model: &str) -> i64 {
     let lower = model.to_lowercase();
     match provider_kind {
@@ -627,6 +632,45 @@ pub fn estimate_context_window(provider_kind: &str, model: &str) -> i64 {
         }
         _ => 128_000,
     }
+}
+
+/// Most recent context window a runtime reported for this provider/model in any conversation.
+fn learned_context_window(conn: &rusqlite::Connection, provider_kind: &str, model: &str) -> Option<i64> {
+    if model.is_empty() {
+        return None;
+    }
+    conn.query_row(
+        "SELECT context_window FROM usage_records
+         WHERE provider_kind=?1 AND model=?2 AND context_window > 0
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        params![provider_kind, model],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Window resolution order: live runtime value, then the value recorded with the usage row,
+/// then one learned from an earlier turn with the same model, then the static estimate.
+fn resolve_context_window(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    member: &str,
+    provider_kind: &str,
+    model: &str,
+    reported: Option<i64>,
+) -> i64 {
+    if let Some(w) = reported.filter(|w| *w > 0) {
+        return w;
+    }
+    if provider_kind == "api" {
+        if let Ok(cfg) = crate::api_agent::load_config(store, member) {
+            if cfg.max_context_tokens > 0 {
+                return cfg.max_context_tokens;
+            }
+        }
+    }
+    learned_context_window(conn, provider_kind, model)
+        .unwrap_or_else(|| estimate_context_window(provider_kind, model))
 }
 
 pub fn conversation_context(
@@ -673,9 +717,9 @@ pub fn conversation_context(
 
         // Query latest non-zero usage record for this conversation (logical or runtime id) and agent.
         // Ignore stale usage rows recorded before the most recent context compaction/rollover.
-        let latest_recorded: Option<(String, i64, i64, i64)> = conn
+        let latest_recorded: Option<(String, i64, i64, i64, i64)> = conn
             .query_row(
-                "SELECT model, input_tokens, output_tokens, cached_tokens
+                "SELECT model, input_tokens, output_tokens, cached_tokens, context_window
                  FROM usage_records
                  WHERE (conversation_id=?1 OR conversation_id=?2) AND (agent_id=?3 OR provider_kind=?4)
                    AND (input_tokens > 0 OR output_tokens > 0 OR cached_tokens > 0)
@@ -683,7 +727,7 @@ pub fn conversation_context(
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT 1",
                 params![conversation_id, alt_conv_id, member, provider_kind, last_compacted_at],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .ok();
 
@@ -703,9 +747,14 @@ pub fn conversation_context(
                         .map(|r| r.0.clone())
                         .unwrap_or_default()
                 };
-                let window = live
-                    .context_window
-                    .unwrap_or_else(|| estimate_context_window(&provider_kind, &model));
+                let window = resolve_context_window(
+                    store,
+                    &conn,
+                    member,
+                    &provider_kind,
+                    &model,
+                    live.context_window,
+                );
                 let used = live.total_tokens.max(live.input_tokens + live.output_tokens);
                 (
                     model,
@@ -716,13 +765,20 @@ pub fn conversation_context(
                     window,
                     "live",
                 )
-            } else if let Some((rec_model, inp, out, cached)) = latest_recorded {
+            } else if let Some((rec_model, inp, out, cached, rec_window)) = latest_recorded {
                 let model = if !session_model.is_empty() {
                     session_model
                 } else {
                     rec_model
                 };
-                let window = estimate_context_window(&provider_kind, &model);
+                let window = resolve_context_window(
+                    store,
+                    &conn,
+                    member,
+                    &provider_kind,
+                    &model,
+                    Some(rec_window),
+                );
                 // Providers like Gemini ACP, DeepSeek Harness, and Claude report cached read tokens
                 // separately from non-cached inputTokens.
                 let used = (effective_input_tokens(&provider_kind, inp, cached) + out).max(0);
@@ -730,11 +786,13 @@ pub fn conversation_context(
             } else if let Some(rollover_tokens) =
                 crate::context_governance::pending_rollover_tokens(conversation_id, member)
             {
-                let window = estimate_context_window(&provider_kind, &session_model);
+                let window =
+                    resolve_context_window(store, &conn, member, &provider_kind, &session_model, None);
                 let used = rollover_tokens.max(0);
                 (session_model, used, 0, 0, used, window, "recorded")
             } else {
-                let window = estimate_context_window(&provider_kind, &session_model);
+                let window =
+                    resolve_context_window(store, &conn, member, &provider_kind, &session_model, None);
                 (session_model, 0, 0, 0, 0, window, "none")
             };
 
@@ -807,6 +865,7 @@ mod tests {
             1000,
             500,
             200,
+            0,
             "completed",
         );
         record(
@@ -815,6 +874,7 @@ mod tests {
             "gemini",
             "gemini-3-pro",
             "gemini-personal",
+            0,
             0,
             0,
             0,
@@ -851,5 +911,40 @@ mod tests {
         assert_eq!(estimate_context_window("claude", "sonnet"), 200_000);
         assert_eq!(estimate_context_window("claude", "claude-opus-4-1"), 200_000);
         assert_eq!(estimate_context_window("claude", "sonnet[1m]"), 1_000_000);
+    }
+
+    #[test]
+    fn context_window_prefers_reported_then_learned_then_estimate() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("t.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+
+        // Nothing known yet: static estimate.
+        assert_eq!(
+            resolve_context_window(&store, &conn, "claude", "claude", "haiku", None),
+            200_000
+        );
+
+        // A turn reported a 1M window for this model; other conversations learn it.
+        record(&store.path, "claude", "claude", "haiku", "c1", 10, 5, 0, 1_000_000, "completed");
+        assert_eq!(
+            resolve_context_window(&store, &conn, "claude", "claude", "haiku", None),
+            1_000_000
+        );
+        // A different model is unaffected.
+        assert_eq!(
+            resolve_context_window(&store, &conn, "claude", "claude", "opus", None),
+            200_000
+        );
+        // An explicit reported value wins.
+        assert_eq!(
+            resolve_context_window(&store, &conn, "claude", "claude", "haiku", Some(500_000)),
+            500_000
+        );
+        // Zero/unknown reported values are ignored.
+        assert_eq!(
+            resolve_context_window(&store, &conn, "claude", "claude", "haiku", Some(0)),
+            1_000_000
+        );
     }
 }

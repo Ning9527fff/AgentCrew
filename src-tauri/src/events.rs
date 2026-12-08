@@ -257,6 +257,10 @@ pub fn emit_schedules_sync() {
     emit_sync(&["schedules"], None, None, None);
 }
 
+pub fn emit_dev_sync() {
+    emit_sync(&["dev"], None, None, None);
+}
+
 pub fn app_handle() -> Option<tauri::AppHandle> {
     HUB.get().map(|hub| hub.app.clone())
 }

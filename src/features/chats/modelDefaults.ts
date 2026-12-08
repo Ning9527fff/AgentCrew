@@ -145,6 +145,19 @@ export async function setGroupFollowPrivate(
   });
 }
 
+/**
+ * 群聊续聊默认沿用各成员上一次请求的模型，这个值来自会话快照。快照加载完成前
+ * 解析出的只是默认模型，此时发送会把默认值写成"上一次请求的模型"，所以先把待发送的模型清空，
+ * 让发送按钮保持不可用。草稿会话没有历史，不需要等待。
+ */
+export function holdModelsUntilSnapshotLoaded(
+  models: Record<string, string>,
+  snapshotLoaded: boolean,
+): Record<string, string> {
+  if (snapshotLoaded) return models;
+  return Object.fromEntries(Object.keys(models).map(id => [id, ""]));
+}
+
 export function sessionOverrideKey(scopeKey: string): string {
   return `${OVERRIDE_PREFIX}${scopeKey}`;
 }

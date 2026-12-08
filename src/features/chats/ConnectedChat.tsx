@@ -2,6 +2,7 @@ import { useState, type ComponentProps } from "react";
 import ChatStage from "./ChatStage";
 import { agentName, useAgents, type Probe } from "./api";
 import {
+  holdModelsUntilSnapshotLoaded,
   readSessionOverrides,
   resolveModelDefault,
   writeSessionOverrides,
@@ -155,7 +156,7 @@ export default function ConnectedChat(p: Props) {
       (efforts[agent] ?? "") !== defaultEffort ||
       (tiers[agent] ?? "default") !== defaultTier);
 
-  const dispatchModels = Object.fromEntries(
+  const readyModels = Object.fromEntries(
     Object.entries(models).map(([id, model]) => [
       id,
       registry.find(a => a.id === id)?.available &&
@@ -164,6 +165,11 @@ export default function ConnectedChat(p: Props) {
         ? model
         : "",
     ]),
+  );
+  // 群聊：快照没加载完时不发送，避免把默认模型当成"上一次请求的模型"写进会话。
+  const dispatchModels = holdModelsUntilSnapshotLoaded(
+    readyModels,
+    !p.group || !!p.isDraft || !!p.snapshot.conversation_id,
   );
 
   async function saveCurrentAsDefault() {

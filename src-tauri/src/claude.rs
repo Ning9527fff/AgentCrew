@@ -6,7 +6,8 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
 };
 
 type Reply = Result<Value, String>;
@@ -129,25 +130,156 @@ impl Installation {
     }
 }
 
-fn claude_reasoning_efforts() -> Value {
-    json!([
-        {"reasoningEffort": "off", "description": "关闭深度思考，响应最快"},
-        {"reasoningEffort": "low", "description": "轻量思考，兼顾速度与基础推理"},
-        {"reasoningEffort": "medium", "description": "均衡思考，适合日常开发与评审"},
-        {"reasoningEffort": "high", "description": "深度思考，适合复杂问题分析"},
-        {"reasoningEffort": "max", "description": "极限思考，耗时最长、推理最充分"}
-    ])
+const MODEL_PROBE_REQUEST_ID: &str = "agentcrew-models";
+const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn effort_description(level: &str) -> String {
+    match level {
+        "off" => "关闭深度思考，响应最快".into(),
+        "low" => "轻量思考，兼顾速度与基础推理".into(),
+        "medium" => "均衡思考，适合日常开发与评审".into(),
+        "high" => "深度思考，适合复杂问题分析".into(),
+        "xhigh" => "超高强度思考，适合长链路与高难度任务".into(),
+        "max" => "极限思考，耗时最长、推理最充分".into(),
+        other => format!("思考程度：{other}"),
+    }
 }
 
-fn default_models() -> Vec<Value> {
-    let efforts = claude_reasoning_efforts();
-    vec![
-        json!({"model": "sonnet", "displayName": "Claude Sonnet (默认)", "isDefault": true, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
-        json!({"model": "opus", "displayName": "Claude Opus", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
-        json!({"model": "haiku", "displayName": "Claude Haiku", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
-        json!({"model": "claude-sonnet-4-5", "displayName": "Claude Sonnet 4.5", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
-        json!({"model": "claude-opus-4-1", "displayName": "Claude Opus 4.1", "isDefault": false, "supportedReasoningEfforts": efforts, "defaultReasoningEffort": "medium"}),
-    ]
+/// Maps the `models` array of Claude Code's stream-json `initialize` response onto the
+/// catalog shape the UI already consumes (same as Codex `model/list`).
+fn parse_models(control_response: &Value) -> Result<Vec<Value>, String> {
+    let body = &control_response["response"];
+    if body["subtype"] != "success" {
+        return Err(format!(
+            "Claude Code initialize 失败：{}",
+            body["error"].as_str().unwrap_or("未知错误")
+        ));
+    }
+    let list = body["response"]["models"]
+        .as_array()
+        .ok_or("Claude Code initialize 响应缺少 models 字段（CLI 版本可能过旧）")?;
+    let mut models = Vec::new();
+    for item in list {
+        let Some(value) = item["value"].as_str().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let mut levels: Vec<String> = if item["supportsEffort"].as_bool().unwrap_or(true) {
+            item["supportedEffortLevels"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !levels.is_empty() && item["supportsThinkingOff"].as_bool() == Some(true) {
+            levels.insert(0, "off".into());
+        }
+        let default_effort = ["medium", "high"]
+            .iter()
+            .find(|l| levels.iter().any(|x| x == *l))
+            .map(|l| (*l).to_owned())
+            .or_else(|| levels.first().cloned());
+        let efforts: Vec<Value> = levels
+            .iter()
+            .map(|l| json!({"reasoningEffort": l, "description": effort_description(l)}))
+            .collect();
+        models.push(json!({
+            "model": value,
+            "displayName": item["displayName"].as_str().filter(|n| !n.is_empty()).unwrap_or(value),
+            "description": item["description"].as_str().unwrap_or(""),
+            "resolvedModel": item["resolvedModel"],
+            "isDefault": value == "default",
+            "supportedReasoningEfforts": efforts,
+            "defaultReasoningEffort": default_effort,
+        }));
+    }
+    if models.is_empty() {
+        return Err("Claude Code 未返回任何可用模型".into());
+    }
+    Ok(models)
+}
+
+/// Asks the installed CLI which models this account can use, the same way the Agent SDK's
+/// `supportedModels()` does: a stream-json `initialize` control request.
+fn fetch_models(executable: &Path) -> Result<Vec<Value>, String> {
+    let mut cmd = command(executable);
+    cmd.current_dir(std::env::temp_dir())
+        .args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 Claude Code 读取模型列表失败：{e}"))?;
+    let pid = child.id();
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        kill_pid(pid);
+        let _ = child.wait();
+        return Err("无法连接 Claude Code 标准输入输出".into());
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if !line.contains("control_response") {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if value["type"] == "control_response"
+                    && value["response"]["request_id"] == MODEL_PROBE_REQUEST_ID
+                {
+                    let _ = tx.send(value);
+                    break;
+                }
+            }
+        }
+    });
+    let request = json!({
+        "type": "control_request",
+        "request_id": MODEL_PROBE_REQUEST_ID,
+        "request": {"subtype": "initialize"}
+    });
+    let sent = writeln!(stdin, "{request}").and_then(|_| stdin.flush());
+    let received = match sent {
+        Ok(()) => rx
+            .recv_timeout(MODEL_PROBE_TIMEOUT)
+            .map_err(|_| "读取 Claude Code 模型列表超时".to_owned()),
+        Err(e) => Err(format!("向 Claude Code 发送 initialize 失败：{e}")),
+    };
+    drop(stdin);
+    kill_pid(pid);
+    let _ = child.wait();
+    parse_models(&received?)
+}
+
+/// Degraded list used only when the CLI cannot be queried. It names CLI aliases (which the
+/// CLI resolves to its own latest versions), never concrete model versions.
+fn fallback_models() -> Vec<Value> {
+    let efforts: Vec<Value> = ["low", "medium", "high", "max"]
+        .iter()
+        .map(|l| json!({"reasoningEffort": l, "description": effort_description(l)}))
+        .collect();
+    [("default", "默认"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+        .iter()
+        .map(|(value, name)| {
+            json!({
+                "model": value,
+                "displayName": name,
+                "description": "未能从 Claude Code 读取模型列表，使用别名备用",
+                "isDefault": *value == "default",
+                "supportedReasoningEfforts": efforts,
+                "defaultReasoningEffort": "medium",
+            })
+        })
+        .collect()
 }
 
 fn apply_reasoning_effort(cmd: &mut Command, effort: Option<&str>) {
@@ -159,11 +291,34 @@ fn apply_reasoning_effort(cmd: &mut Command, effort: Option<&str>) {
             cmd.env("CLAUDE_CODE_EFFORT_LEVEL", "low");
             cmd.args(["--settings", r#"{"alwaysThinkingEnabled":false}"#]);
         }
-        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
+        Some(level)
+            if !level.is_empty()
+                && level.len() <= 32
+                && level.bytes().all(|b| b.is_ascii_lowercase()) =>
+        {
             cmd.env("CLAUDE_CODE_EFFORT_LEVEL", level);
         }
         _ => {}
     }
+}
+
+/// Context window the CLI reports in the `result` event (`modelUsage.<model>.contextWindow`).
+/// When several models ran (e.g. sub-agents), the one that consumed the most input is the main model.
+fn claude_context_window(model_usage: &Value) -> i64 {
+    let Some(map) = model_usage.as_object() else {
+        return 0;
+    };
+    map.values()
+        .filter_map(|m| {
+            let window = m["contextWindow"].as_i64().filter(|w| *w > 0)?;
+            let load = m["inputTokens"].as_i64().unwrap_or(0)
+                + m["cacheReadInputTokens"].as_i64().unwrap_or(0)
+                + m["cacheCreationInputTokens"].as_i64().unwrap_or(0);
+            Some((load, window))
+        })
+        .max_by_key(|(load, _)| *load)
+        .map(|(_, window)| window)
+        .unwrap_or(0)
 }
 
 fn extract_claude_usage(u: &Value) -> Option<(i64, i64, i64)> {
@@ -436,12 +591,12 @@ fn kill_pid(pid: u32) {
 
 impl Runtime {
     pub fn probe(&self, _store: &Store) -> Reply {
-        let _operation = self.operation.lock().map_err(|e| e.to_string())?;
         if let Some(cached) = self.cached_probe.lock().map_err(|e| e.to_string())?.as_ref() {
             if cached["auth"].is_string() {
                 return Ok(cached.clone());
             }
         }
+        // No `operation` lock here: reading the model list can take seconds and must not block sends.
         let install = Installation::find()?;
         let caps = json!({
             "resume": true,
@@ -451,17 +606,26 @@ impl Runtime {
             "streaming": true,
             "workspace_isolation": false
         });
+        let (models, source, models_error) = match fetch_models(&install.executable) {
+            Ok(models) => (models, "cli", None),
+            Err(error) => (fallback_models(), "fallback", Some(error)),
+        };
         let result = json!({
             "version": install.version,
             "executable": install.executable,
             "runtime_kind": "claude-code-cli",
             "auth": "Claude Code CLI 原厂登录（额度以真实执行为准）",
             "requires_auth": true,
-            "models": default_models(),
+            "models": models,
+            "models_source": source,
+            "models_error": models_error,
             "sidebar_warning": null,
             "capabilities": caps
         });
-        *self.cached_probe.lock().map_err(|e| e.to_string())? = Some(result.clone());
+        // A degraded list is not cached, so the next probe asks the CLI again.
+        if source == "cli" {
+            *self.cached_probe.lock().map_err(|e| e.to_string())? = Some(result.clone());
+        }
         Ok(result)
     }
 
@@ -923,6 +1087,7 @@ impl Runtime {
                                     input_tokens,
                                     output_tokens,
                                     cache_read,
+                                    claude_context_window(&val["modelUsage"]),
                                     if val["is_error"].as_bool().unwrap_or(false) {
                                         "failed"
                                     } else {
@@ -1070,19 +1235,70 @@ mod tests {
         assert_eq!(truncate_chars("短输出", 4_000), "短输出");
     }
 
+    fn sample_initialize_response() -> Value {
+        json!({"type":"control_response","response":{"subtype":"success","request_id":"agentcrew-models","response":{"models":[
+            {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"d","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsThinkingOff":false},
+            {"value":"claude-fable-5-2","resolvedModel":"claude-fable-5-2","displayName":"Fable","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"plain","displayName":"","supportsEffort":false},
+            {"value":"thinker","supportsEffort":true,"supportedEffortLevels":["low","high"],"supportsThinkingOff":true},
+            {"displayName":"no value"}
+        ]}}})
+    }
+
     #[test]
-    fn default_models_advertise_reasoning_efforts() {
-        let models = default_models();
-        assert!(!models.is_empty());
-        for m in &models {
-            assert_eq!(m["defaultReasoningEffort"], "medium");
-            let efforts: Vec<&str> = m["supportedReasoningEfforts"]
+    fn parses_models_from_initialize_response() {
+        let models = parse_models(&sample_initialize_response()).unwrap();
+        let ids: Vec<&str> = models.iter().filter_map(|m| m["model"].as_str()).collect();
+        assert_eq!(ids, vec!["default", "claude-fable-5-2", "plain", "thinker"]);
+        assert_eq!(models[0]["isDefault"], true);
+        assert_eq!(models[1]["isDefault"], false);
+        let efforts = |m: &Value| -> Vec<String> {
+            m["supportedReasoningEfforts"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(|e| e["reasoningEffort"].as_str())
-                .collect();
-            assert_eq!(efforts, vec!["off", "low", "medium", "high", "max"]);
+                .map(|e| e["reasoningEffort"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(efforts(&models[0]), ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(models[0]["defaultReasoningEffort"], "medium");
+        // supportsEffort=false -> no picker; displayName empty -> falls back to the id.
+        assert!(efforts(&models[2]).is_empty());
+        assert_eq!(models[2]["displayName"], "plain");
+        // "off" only appears when the CLI says thinking can be turned off.
+        assert_eq!(efforts(&models[3]), ["off", "low", "high"]);
+        assert_eq!(models[3]["defaultReasoningEffort"], "high");
+    }
+
+    /// Needs a logged-in local `claude`; run with `cargo test --lib live_claude_models -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_claude_models() {
+        let install = Installation::find().unwrap();
+        let models = fetch_models(&install.executable).unwrap();
+        for m in &models {
+            println!("{} | {} | {:?}", m["model"], m["displayName"], m["supportedReasoningEfforts"]);
+        }
+        assert!(models.iter().any(|m| m["isDefault"] == true));
+    }
+
+    #[test]
+    fn rejects_failed_or_empty_initialize_response() {
+        let failed = json!({"type":"control_response","response":{"subtype":"error","error":"boom"}});
+        assert!(parse_models(&failed).unwrap_err().contains("boom"));
+        let missing = json!({"response":{"subtype":"success","response":{}}});
+        assert!(parse_models(&missing).is_err());
+        let empty = json!({"response":{"subtype":"success","response":{"models":[]}}});
+        assert!(parse_models(&empty).is_err());
+    }
+
+    #[test]
+    fn fallback_models_use_aliases_only() {
+        let models = fallback_models();
+        assert_eq!(models.iter().filter(|m| m["isDefault"] == true).count(), 1);
+        for m in &models {
+            let id = m["model"].as_str().unwrap();
+            assert!(!id.contains('-') && !id.chars().any(|c| c.is_ascii_digit()), "{id}");
         }
     }
 
@@ -1156,5 +1372,16 @@ mod tests {
             extract_claude_usage(&json!({"cache_read_input_tokens": 1000})),
             Some((0, 0, 1000))
         );
+    }
+
+    #[test]
+    fn reads_context_window_from_result_model_usage() {
+        let mu = json!({
+            "claude-haiku-5-5": {"inputTokens": 47165, "cacheReadInputTokens": 0, "contextWindow": 1000000},
+            "claude-opus-5-5": {"inputTokens": 900, "contextWindow": 200000}
+        });
+        assert_eq!(claude_context_window(&mu), 1_000_000);
+        assert_eq!(claude_context_window(&json!({})), 0);
+        assert_eq!(claude_context_window(&Value::Null), 0);
     }
 }
