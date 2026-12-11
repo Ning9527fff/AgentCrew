@@ -125,6 +125,67 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     format!("{taken}…")
 }
 
+fn is_substantive_summary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed == "[历史结构化控制块已省略]" {
+        return false;
+    }
+    if trimmed.starts_with('#')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '=' | '*' | '_' | ' ' | '\t'))
+    {
+        return false;
+    }
+    let cleaned = trimmed.trim_matches(|c: char| {
+        matches!(
+            c,
+            '。' | '.' | '！' | '!' | '，' | ',' | '：' | ':' | '~' | '～' | ' '
+        )
+    });
+    if cleaned.chars().count() < 6
+        && matches!(
+            cleaned.to_ascii_lowercase().as_str(),
+            "好的"
+                | "收到"
+                | "明白"
+                | "了解"
+                | "没问题"
+                | "可以"
+                | "已收到"
+                | "好的收到"
+                | "ok"
+                | "okay"
+                | "sure"
+                | "got it"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_substantive_summary_line(text: &str) -> String {
+    let picked: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| is_substantive_summary_line(l))
+        .take(2)
+        .collect();
+    if picked.is_empty() {
+        let fallback = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && *l != "[历史结构化控制块已省略]")
+            .unwrap_or("");
+        clip_str(fallback, 220)
+    } else {
+        clip_str(&picked.join(" "), 220)
+    }
+}
+
 /// Build a structured rolling checkpoint summary from conversation messages up to `up_to_sequence`.
 pub fn build_structured_summary(
     store: &Store,
@@ -170,15 +231,19 @@ pub fn build_structured_summary(
     let first_goal = rows
         .iter()
         .find(|(_, role, _, _)| role == "user")
-        .map(|(_, _, _, text)| clip_str(text.trim(), 400))
+        .map(|(_, _, _, text)| {
+            let clean = crate::group_context::sanitize_history_text(text);
+            clip_str(clean.trim(), 400)
+        })
         .unwrap_or_else(|| "未记录".to_owned());
 
     let mut conclusions = Vec::new();
     let mut open_questions = Vec::new();
     let mut file_mentions = HashSet::new();
 
-    for (_, role, agent, text) in rows.iter().rev().take(24) {
-        let trimmed = text.trim();
+    for (_, role, agent, raw_text) in rows.iter().rev().take(24) {
+        let sanitized = crate::group_context::sanitize_history_text(raw_text);
+        let trimmed = sanitized.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -190,14 +255,17 @@ pub fn build_structured_summary(
         }
         if role == "assistant" {
             let who = agent.as_deref().unwrap_or("助手");
-            let first_line = trimmed.lines().find(|l| !l.trim().is_empty()).unwrap_or(trimmed);
+            let substantive = extract_substantive_summary_line(trimmed);
+            if substantive.is_empty() {
+                continue;
+            }
             if trimmed.contains('?') || trimmed.contains('？') || trimmed.contains("分歧") || trimmed.contains("待确认") {
                 if open_questions.len() < 4 {
-                    open_questions.push(format!("- [{who}] {}", clip_str(first_line, 180)));
+                    open_questions.push(format!("- [{who}] {}", clip_str(&substantive, 180)));
                 }
             }
             if conclusions.len() < 6 {
-                conclusions.push(format!("- [{who}] {}", clip_str(first_line, 200)));
+                conclusions.push(format!("- [{who}] {substantive}"));
             }
         }
     }
@@ -741,5 +809,36 @@ mod tests {
         .unwrap();
         let second = check_auto_compact_before_send(None, &store, conv, "gemini").unwrap();
         assert!(second.is_none(), "cooldown should skip auto-compact without error");
+    }
+
+    #[test]
+    fn structured_summary_strips_control_blocks_and_skips_greetings_and_headings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+        let conn = store.connect().unwrap();
+        let conv = "conv-summary-quality";
+        conn.execute(
+            "INSERT INTO conversations(id, workspace_path) VALUES(?1, ?2)",
+            params![conv, dir.path().to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id, item_id, role, text, agent) VALUES(?1, 'u1', 'user', '重构上下文构建器', 'codex')",
+            [conv],
+        )
+        .unwrap();
+        let reply = "# 排查报告\n---\n好的！\n收到。\n已将上下文输出改为时间正序并过滤历史控制块。\n补充说明：数据库原始记录保持不变。\n```agentcrew-dispatch\n{\"to\":\"deepseek\",\"instruction\":\"不要出现在摘要里\"}\n```";
+        conn.execute(
+            "INSERT INTO codex_messages(conversation_id, item_id, role, text, agent) VALUES(?1, 'a1', 'assistant', ?2, 'codex')",
+            params![conv, reply],
+        )
+        .unwrap();
+
+        let (_, summary) = build_structured_summary(&store, conv, None).unwrap();
+        assert!(summary.contains("已将上下文输出改为时间正序并过滤历史控制块。"));
+        assert!(!summary.contains("不要出现在摘要里"));
+        assert!(!summary.contains("agentcrew-dispatch"));
+        assert!(!summary.contains("- [codex] # 排查报告"));
+        assert!(!summary.contains("- [codex] 好的"));
     }
 }

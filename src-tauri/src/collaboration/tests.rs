@@ -2483,3 +2483,195 @@ fn closing_turn_enqueue_is_idempotent_within_same_window() {
         "at most one closing turn may be enqueued per (generation, user_window)"
     );
 }
+
+#[test]
+fn retry_member_requeues_only_failed_member_and_respects_project_busy_guard() {
+    let (dir, store, group) = fixture();
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE group_task_members SET model='model'", [])
+        .unwrap();
+    let providers = Providers::default();
+    assert!(providers.tick(&store));
+
+    // Codex fails (interrupted -> blocked), while DeepSeek completes cleanly.
+    providers
+        .sessions
+        .borrow_mut()
+        .get_mut("codex")
+        .unwrap()["status"] = json!("interrupted");
+    providers.finish(&store, &group, "deepseek", "deepseek 已完成自己的部分");
+    assert!(!providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "blocked");
+    assert_eq!(member_task(&store, "task", "codex").unwrap().status, "blocked");
+    assert_eq!(
+        member_task(&store, "task", "deepseek").unwrap().status,
+        "completed"
+    );
+
+    // Retrying a completed member is rejected.
+    assert!(retry_member(&store, &group, "task", "deepseek").is_err());
+
+    // Bind the group to a project with a running coder -> retry_member must be blocked.
+    let project_dir = dir.path().join("retry-project");
+    std::fs::create_dir(&project_dir).unwrap();
+    let project = store.add_project(project_dir.to_str().unwrap()).unwrap();
+    crate::dev_workflow::dev_project_list; // ensure module linked
+    {
+        let conn = store.connect().unwrap();
+        conn.execute(
+            "UPDATE chat_groups SET project_id=?2 WHERE conversation_id=?1",
+            params![&group, &project.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dev_projects(project_id) VALUES(?1)",
+            [&project.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations(id,workspace_path) VALUES('dev-s1',?1)",
+            [&project.primary_root],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dev_sessions(conversation_id,project_id,name,role_mode,architect_agent,architect_model,coder_agent,coder_model)
+             VALUES('dev-s1',?1,'dev','dual','codex','model','deepseek','model')",
+            [&project.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dev_contracts(id,session_id,project_id,code,title,contract_rel_path,status)
+             VALUES('ct-busy','dev-s1',?1,'T1','busy','.agents/agentRecord/T1.md','running_coder')",
+            [&project.id],
+        )
+        .unwrap();
+    }
+    let busy_err = retry_member(&store, &group, "task", "codex").unwrap_err();
+    assert!(busy_err.contains("\"blocked\":true"));
+
+    // Clear running_coder and retry the failed member `codex`.
+    store
+        .connect()
+        .unwrap()
+        .execute("UPDATE dev_contracts SET status='completed' WHERE id='ct-busy'", [])
+        .unwrap();
+    retry_member(&store, &group, "task", "codex").unwrap();
+
+    let after_retry = latest(&store, &group).unwrap().unwrap();
+    assert_eq!(after_retry.status, "running");
+    assert_eq!(
+        member_task(&store, "task", "codex").unwrap().status,
+        "idle"
+    );
+    assert_eq!(
+        member_task(&store, "task", "deepseek").unwrap().status,
+        "completed"
+    );
+
+    // Next tick launches only codex; deepseek stays completed.
+    assert!(providers.tick(&store));
+    assert_eq!(
+        *providers.starts.borrow(),
+        ["codex", "deepseek", "codex"]
+    );
+    providers.finish(&store, &group, "codex", "codex 重试成功");
+    assert!(!providers.tick(&store));
+    assert_eq!(task(&store, "task").unwrap().status, "idle");
+    assert_eq!(
+        member_task(&store, "task", "codex").unwrap().status,
+        "completed"
+    );
+}
+
+#[test]
+fn group_context_orders_chronologically_labels_user_speakers_sanitizes_control_blocks_and_deduplicates_current_message() {
+    let (_dir, store, group) = fixture();
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM codex_messages WHERE conversation_id=?1", [&group])
+        .unwrap();
+    conn.execute("DELETE FROM group_task_inputs", []).unwrap();
+
+    // 1. Earliest user message addressed to codex (agent='codex').
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'msg-u1','user','@Codex 第一条用户需求','codex')",
+        [&group],
+    )
+    .unwrap();
+    // 2. Assistant reply containing a closed agentcrew-dispatch block and an unclosed agentcrew-contract block.
+    let reply_with_blocks = "已完成初步排查。\n```agentcrew-dispatch\n{\"to\":\"deepseek\",\"instruction\":\"旧派发指令\",\"mode\":\"read_only\"}\n```\n后续补充说明。\n````agentcrew-contract\n{\"code\":\"T1\"}";
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'msg-a1','assistant',?2,'codex')",
+        params![&group, reply_with_blocks],
+    )
+    .unwrap();
+    // 3. Second user message (the one currently being delivered in this turn).
+    conn.execute(
+        "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,'msg-u2','user','@DeepSeek 当前轮正在投递的用户消息','deepseek')",
+        [&group],
+    )
+    .unwrap();
+
+    let ctx = crate::group_context::build_excluding(&store, &group, "排查", Some("msg-u2")).unwrap();
+
+    // Chronological order: msg-u1 appears before msg-a1.
+    let pos_u1 = ctx.find("消息 msg-u1").expect("msg-u1 in context");
+    let pos_a1 = ctx.find("消息 msg-a1").expect("msg-a1 in context");
+    assert!(pos_u1 < pos_a1, "context must be in chronological order: {ctx}");
+    assert!(ctx.contains("最近聊天（按时间正序，最早 → 最新）："));
+
+    // Speaker labels: user message is labeled [用户], never `user / codex`; assistant is labeled [Agent @codex].
+    assert!(ctx.contains("[用户] / 消息 msg-u1"));
+    assert!(!ctx.contains("user / codex"));
+    assert!(ctx.contains("[Agent @codex] / 消息 msg-a1"));
+
+    // Control blocks are replaced with [历史结构化控制块已省略] in context, while DB row remains intact.
+    assert!(ctx.contains("[历史结构化控制块已省略]"));
+    assert!(!ctx.contains("旧派发指令"));
+    assert!(!ctx.contains("agentcrew-dispatch"));
+    assert!(!ctx.contains("agentcrew-contract"));
+    let stored_raw: String = conn
+        .query_row(
+            "SELECT text FROM codex_messages WHERE conversation_id=?1 AND item_id='msg-a1'",
+            [&group],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(stored_raw.contains("agentcrew-dispatch"));
+
+    // Excluded current item `msg-u2` does not appear in the history block.
+    assert!(!ctx.contains("msg-u2"));
+    assert!(!ctx.contains("当前轮正在投递的用户消息"));
+
+    // Verify `prompt::build_prompt` deduplicates the current user message from `owner_messages` and `group_context`.
+    conn.execute(
+        "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation)
+         VALUES('task','msg-u1','codex','model','@Codex 第一条用户需求','user','delivered',0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation)
+         VALUES('task','msg-u2','deepseek','model','@DeepSeek 当前轮正在投递的用户消息','user','selected',0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE group_task_members SET status='starting',pending_prompt='本轮处理：@DeepSeek 当前轮正在投递的用户消息',source_agent='user',source_message='msg-u2' WHERE task_id='task' AND agent='deepseek'",
+        [],
+    )
+    .unwrap();
+    let mut current = member_task(&store, "task", "deepseek").unwrap();
+    current.thread_id = None;
+    current.sequence_start = 0;
+    conn.execute("DELETE FROM group_task_inputs WHERE target_agent='deepseek' AND status='delivered'", [])
+        .unwrap();
+    let evidence = task_results::capture_light(&store.conversation_root(&group).unwrap());
+    let prompt_text = prompt::build_prompt(&store, &current, &evidence).unwrap();
+    assert_eq!(
+        prompt_text.matches("当前轮正在投递的用户消息").count(),
+        1,
+        "current user message should appear only once (in 本轮投递内容): {prompt_text}"
+    );
+}

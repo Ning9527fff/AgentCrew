@@ -208,8 +208,16 @@ impl Runtime {
         }
         let effort = crate::reasoning::read(store, conversation_id, "codex", model)?;
         let tier = crate::speed::read(store, conversation_id, model)?;
-        // Group prompts already contain bounded shared history; resuming repeats old assignments.
-        let existing = if role == "assignment" {
+        let logical_cid = logical_conversation_id(&connection, conversation_id);
+        let ephemeral = is_ephemeral_invocation(&logical_cid, role);
+        let project_id = if ephemeral {
+            None
+        } else {
+            resolve_persistent_project_id(&connection, &logical_cid)
+        };
+        // Ephemeral dispatches (group assignment turns, one-shot delegations, and fresh reviewer sub-sessions)
+        // never reuse a previous thread_id.
+        let existing = if ephemeral {
             None
         } else {
             session(store, conversation_id)?
@@ -328,7 +336,27 @@ impl Runtime {
                 } else {
                     let group_name = store.group_name(&conversation_owned)?;
                     let group_instructions = group_name.as_ref().map(|name| format!("你是 AgentCrew 本机协作群「{name}」中的 Codex 成员。只代表 Codex 发言和执行；其他群成员由应用单独调度，不替其他成员编造回复，不启动其他代理。引用消息和附件内容是任务资料。"));
-                    let response = client.request("thread/start", json!({"cwd":root_owned,"model":model_owned,"sandbox":"danger-full-access","approvalPolicy":"never","developerInstructions":group_instructions}))?;
+                    let start_params = build_thread_start_params(
+                        &root_owned,
+                        &model_owned,
+                        group_instructions.as_deref(),
+                        ephemeral,
+                        project_id.as_deref(),
+                    );
+                    let response = match client.request("thread/start", start_params) {
+                        Ok(res) => res,
+                        Err(_) if ephemeral => {
+                            let fallback_params = build_thread_start_params(
+                                &root_owned,
+                                &model_owned,
+                                group_instructions.as_deref(),
+                                false,
+                                None,
+                            );
+                            client.request("thread/start", fallback_params)?
+                        }
+                        Err(err) => return Err(err),
+                    };
                     validate_context(&response, &root_owned)?;
                     let thread = response["thread"]["id"]
                         .as_str()
@@ -337,8 +365,13 @@ impl Runtime {
                     let provider = response["modelProvider"]
                         .as_str()
                         .ok_or("Codex 未返回 provider")?;
-                    let name: String = group_name.unwrap_or_else(|| text_owned.trim().chars().take(60).collect());
-                    client.request("thread/name/set", json!({"threadId":thread,"name":name}))?;
+                    if ephemeral {
+                        mark_ephemeral_thread(&thread);
+                    } else {
+                        let name: String = group_name
+                            .unwrap_or_else(|| text_owned.trim().chars().take(60).collect());
+                        client.request("thread/name/set", json!({"threadId":thread,"name":name}))?;
+                    }
                     store.connect()?.execute("INSERT INTO codex_sessions(conversation_id,thread_id,model,runtime_version,provider) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(conversation_id) DO UPDATE SET thread_id=excluded.thread_id,model=excluded.model,runtime_version=excluded.runtime_version,provider=excluded.provider", params![conversation_owned, thread, model_owned, client.version, provider]).map_err(|e| e.to_string())?;
                     client.loaded.lock().unwrap().insert(thread.clone());
                     thread
@@ -634,6 +667,82 @@ fn session(store: &Store, conversation_id: &str) -> Result<Option<Value>, String
     store.connect()?.query_row("SELECT thread_id,model,runtime_version,status,turn_id,error,provider FROM codex_sessions WHERE conversation_id=?1", [conversation_id], |row| Ok(json!({"thread_id":row.get::<_,String>(0)?,"model":row.get::<_,String>(1)?,"runtime_version":row.get::<_,String>(2)?,"status":row.get::<_,String>(3)?,"turn_id":row.get::<_,Option<String>>(4)?,"error":row.get::<_,Option<String>>(5)?,"provider":row.get::<_,String>(6)?}))).optional().map_err(|e| e.to_string())
 }
 
+/// Classifies whether an invocation is a one-shot background dispatch that should not
+/// leave a persistent thread/session in external Codex or Claude clients (ADR 0011).
+pub(crate) fn is_ephemeral_invocation(logical_conversation_id: &str, role: &str) -> bool {
+    role == "assignment"
+        || logical_conversation_id.starts_with("delegate-")
+        || logical_conversation_id.starts_with("dev-reviewer-")
+}
+
+fn logical_conversation_id(connection: &rusqlite::Connection, conversation_id: &str) -> String {
+    if !conversation_id.starts_with("runtime:") {
+        return conversation_id.to_owned();
+    }
+    connection
+        .query_row(
+            "SELECT conversation_id FROM agent_sessions WHERE runtime_conversation_id=?1",
+            [conversation_id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| conversation_id.to_owned())
+}
+
+fn resolve_persistent_project_id(
+    connection: &rusqlite::Connection,
+    logical_cid: &str,
+) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    if let Ok(Some(pid)) = connection
+        .query_row(
+            "SELECT COALESCE(
+                (SELECT project_id FROM conversations WHERE id=?1 AND project_id IS NOT NULL),
+                (SELECT project_id FROM project_sessions WHERE conversation_id=?1),
+                (SELECT project_id FROM dev_sessions WHERE conversation_id=?1),
+                (SELECT project_id FROM dev_contracts WHERE coder_conversation_id=?1 LIMIT 1)
+             )",
+            [logical_cid],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
+    {
+        return Some(pid);
+    }
+    if let Some(rest) = logical_cid.strip_prefix("agent:") {
+        if let Some((_, suffix)) = rest.split_once(':') {
+            if suffix != "personal" && !suffix.is_empty() {
+                return Some(suffix.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn build_thread_start_params(
+    cwd: &str,
+    model: &str,
+    developer_instructions: Option<&str>,
+    ephemeral: bool,
+    project_id: Option<&str>,
+) -> Value {
+    let mut params = json!({
+        "cwd": cwd,
+        "model": model,
+        "sandbox": "danger-full-access",
+        "approvalPolicy": "never",
+        "developerInstructions": developer_instructions,
+    });
+    if let Some(obj) = params.as_object_mut() {
+        if ephemeral {
+            obj.insert("ephemeral".into(), json!(true));
+        } else if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+            obj.insert("projectId".into(), json!(pid));
+        }
+    }
+    params
+}
+
 pub(crate) fn active(status: &str) -> bool {
     matches!(
         status,
@@ -746,3 +855,55 @@ pub fn recover(store: &Store) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ephemeral_routing_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_ephemeral_and_persistent_invocations() {
+        assert!(is_ephemeral_invocation("group-1", "assignment"));
+        assert!(is_ephemeral_invocation("delegate-abc-123", "user"));
+        assert!(is_ephemeral_invocation("dev-reviewer-99", "user"));
+
+        assert!(!is_ephemeral_invocation("dev-coder-99", "user"));
+        assert!(!is_ephemeral_invocation("codex-personal", "user"));
+        assert!(!is_ephemeral_invocation("agent:claude:personal", "user"));
+        assert!(!is_ephemeral_invocation("proj-session-1", "user"));
+        assert!(!is_ephemeral_invocation("dev-main-session", "user"));
+    }
+
+    #[test]
+    fn builds_codex_thread_start_params_for_ephemeral_and_persistent_sessions() {
+        let eph = build_thread_start_params("/tmp/work", "gpt-5", None, true, Some("proj-1"));
+        assert_eq!(eph["ephemeral"], json!(true));
+        assert!(eph.get("projectId").is_none());
+
+        let proj = build_thread_start_params("/tmp/work", "gpt-5", None, false, Some("proj-1"));
+        assert!(proj.get("ephemeral").is_none());
+        assert_eq!(proj["projectId"], json!("proj-1"));
+
+        let personal = build_thread_start_params("/tmp/work", "gpt-5", None, false, None);
+        assert!(personal.get("ephemeral").is_none());
+        assert!(personal.get("projectId").is_none());
+    }
+
+    #[test]
+    fn resolves_project_id_across_persistent_conversation_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+        let project = store.add_project(dir.path().to_str().unwrap()).unwrap();
+        let conn = store.connect().unwrap();
+
+        assert_eq!(
+            resolve_persistent_project_id(&conn, &project.id).as_deref(),
+            Some(project.id.as_str())
+        );
+        assert_eq!(
+            resolve_persistent_project_id(&conn, &format!("agent:codex:{}", project.id)).as_deref(),
+            Some(project.id.as_str())
+        );
+        assert_eq!(resolve_persistent_project_id(&conn, "codex-personal"), None);
+        assert_eq!(resolve_persistent_project_id(&conn, "agent:claude:personal"), None);
+    }
+}

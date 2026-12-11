@@ -79,14 +79,70 @@ fn conversation(
         store.group(group)?;
         Ok(group.to_owned())
     } else if let (Some(project), Some(session)) = (project, session) {
-        store.verify_project_session(project, session)?;
+        if !crate::dev_workflow::verify_dev_session(store, project, session)? {
+            store.verify_project_session(project, session)?;
+        }
         Ok(session.to_owned())
     } else if let Some(session) = session {
-        store.verify_private_session(agent, session)?;
+        if crate::dev_workflow::dev_session_project_id(store, session)?.is_none() {
+            store.verify_private_session(agent, session)?;
+        }
         Ok(session.to_owned())
     } else {
         agents::private_conversation(store, agent, project)
     }
+}
+
+fn format_project_busy_error(project_id: &str) -> String {
+    json!({
+        "status": "blocked",
+        "blocked": true,
+        "project_id": project_id,
+        "reason": "当前项目已有正在执行的 Coder 任务，为保证同一工作区单写者约束，本次发送已被阻断。",
+        "suggested_command": "agent_cancel"
+    })
+    .to_string()
+}
+
+pub(crate) fn check_agent_send_guard(
+    store: &Store,
+    agent: &str,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let id = conversation(store, agent, None, project_id, session_id)?;
+    crate::dev_workflow::ensure_dev_session_open(store, &id)?;
+    if session_id.is_some() {
+        if project_id.is_some() {
+            store.ensure_project_session_open(&id)?;
+        } else if crate::dev_workflow::dev_session_project_id(store, &id)?.is_none() {
+            store.ensure_private_session_open(&id)?;
+        }
+    }
+    let resolved_project = match project_id {
+        Some(project) => Some(project.to_owned()),
+        None => crate::dev_workflow::dev_session_project_id(store, &id)?,
+    };
+    if let Some(ref pid) = resolved_project {
+        if crate::dev_workflow::is_project_busy(store, pid) {
+            return Err(format_project_busy_error(pid));
+        }
+    }
+    Ok((id, resolved_project))
+}
+
+pub(crate) fn check_agent_group_send_guard(
+    store: &Store,
+    group_id: &str,
+) -> Result<Vec<String>, String> {
+    let group = store.group(group_id)?;
+    store.ensure_session_open(group_id)?;
+    if let Some(ref pid) = group.project_id {
+        if crate::dev_workflow::is_project_busy(store, pid) {
+            return Err(format_project_busy_error(pid));
+        }
+    }
+    Ok(group.members)
 }
 
 #[tauri::command]
@@ -207,14 +263,12 @@ pub async fn agent_send(
             return Err("所有派发已暂停，请先继续。".into());
         }
         crate::collaboration::manual_send(&store, &model, &text)?;
-        let id = conversation(&store, &agent, None, project_id.as_deref(), session_id.as_deref())?;
-        if session_id.is_some() {
-            if project_id.is_some() {
-                store.ensure_project_session_open(&id)?;
-            } else {
-                store.ensure_private_session_open(&id)?;
-            }
-        }
+        let (id, resolved_project) = check_agent_send_guard(
+            &store,
+            &agent,
+            project_id.as_deref(),
+            session_id.as_deref(),
+        )?;
         let status = crate::chat_queue::session_status(&app, &store, &agent, &id)?;
         let delegation_active = crate::delegation::has_active(&store, &id)?;
         let is_active = status.as_deref().is_some_and(crate::codex::active) || delegation_active;
@@ -252,7 +306,7 @@ pub async fn agent_send(
             &store,
             &id,
             false,
-            project_id.is_some(),
+            resolved_project.is_some(),
             &refs,
         )?;
         let delegation_ctx = crate::delegation::prompt_context(&store, &id, &agent)?;
@@ -474,7 +528,7 @@ pub async fn agent_group_send(
         let gate = app.state::<crate::deepseek::ExecutionGate>();
         let _guard = gate.0.lock().map_err(|e| e.to_string())?;
         let store = app.state::<Store>();
-        let members = store.group(&group_id)?.members;
+        let members = check_agent_group_send_guard(&store, &group_id)?;
         for agent in members {
             let Some(model) = models.get(&agent).filter(|s| !s.is_empty()) else {
                 continue;

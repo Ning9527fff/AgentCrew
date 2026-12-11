@@ -431,6 +431,38 @@ export const updateApiAgent = async (agentId: string, input: ApiAgentInput) => {
   return result;
 };
 
+export interface DevContract {
+  id: string;
+  session_id: string;
+  project_id: string;
+  code: string;
+  title: string;
+  contract_rel_path: string;
+  allowed_paths: string[];
+  status: string;
+  rework_count: number;
+  max_reworks: number;
+  coder_conversation_id: string | null;
+  reviewer_conversation_id: string | null;
+  turn_start_sequence: number | null;
+  baseline_tree: string | null;
+  latest_tree: string | null;
+  review_before_tree: string | null;
+  review_after_tree: string | null;
+  violations: string[];
+  last_verdict: string | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function retryDevContract(contractId: string): Promise<DevContract> {
+  if (!desktop) {
+    throw new Error("请在桌面版中重试开发契约。");
+  }
+  return invoke<DevContract>("dev_contract_retry", { contractId });
+}
+
 export const getApiAgentConfig = (agentId: string) =>
   invoke<ApiAgentConfig>("api_agent_config_get", { agentId });
 export const running = (status?: string) => ["starting", "running", "waiting_approval", "cancel_requested", "stopping"].includes(status ?? "");

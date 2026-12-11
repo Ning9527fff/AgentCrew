@@ -279,6 +279,11 @@ pub(super) fn build_prompt(
         ) {
             sections.push(wiki_ctx);
         }
+        if let Ok(Some(shared_ctx)) =
+            crate::relay_client::build_group_shared_context(store, &current.conversation_id)
+        {
+            sections.push(shared_ctx);
+        }
         if let Some(rollover) = crate::context_governance::take_pending_rollover_context(
             &current.conversation_id,
             &current.current_agent,
@@ -294,22 +299,39 @@ pub(super) fn build_prompt(
         }
         return Ok(limited(&sections.join("\n\n"), 24_000));
     }
-    let mut owner_statement = connection.prepare("SELECT message_id,text FROM group_task_inputs WHERE task_id=?1 AND source_agent='user' AND status!='cancelled' GROUP BY message_id ORDER BY MIN(id) DESC LIMIT 20").map_err(|e|e.to_string())?;
-    let owner_messages = owner_statement
+    let exclude_current_user_item = if current.pending_source_agent == "user" {
+        current.pending_source_message.as_deref()
+    } else {
+        None
+    };
+    let mut owner_statement = connection
+        .prepare(
+            "SELECT message_id,text FROM group_task_inputs
+             WHERE task_id=?1 AND source_agent='user' AND status!='cancelled'
+             GROUP BY message_id ORDER BY MIN(id) DESC LIMIT 20",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut owner_rows = owner_statement
         .query_map([&current.id], |r| {
-            Ok(format!(
-                "用户消息 {}：\n{}",
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let history = crate::group_context::build(
+    if let Some(exclude_id) = exclude_current_user_item {
+        owner_rows.retain(|(msg_id, _)| msg_id != exclude_id);
+    }
+    // Present user messages in chronological order (oldest -> newest).
+    owner_rows.reverse();
+    let owner_messages: Vec<String> = owner_rows
+        .into_iter()
+        .map(|(msg_id, text)| format!("用户消息 {msg_id}：\n{text}"))
+        .collect();
+    let history = crate::group_context::build_excluding(
         store,
         &current.conversation_id,
         clean_query.unwrap_or(&current.pending_prompt),
+        exclude_current_user_item,
     )?;
     let previous = task_results::previous_context(store, current)?;
     let mut sections = vec![
@@ -320,12 +342,17 @@ pub(super) fn build_prompt(
             current.turn_count + 1,
         ),
         format!("本次最初目标：\n{}", limited(&current.objective, 4_000)),
-        format!(
-            "本次用户亲自发送的新消息（最新在前）：\n{}",
-            limited(&owner_messages.join("\n\n"), 8_000)
-        ),
-        format!("本轮投递内容：\n{}", limited(&current.pending_prompt, 18_000)),
     ];
+    if !owner_messages.is_empty() {
+        sections.push(format!(
+            "本次用户亲自发送的新消息（按时间正序，最早 → 最新）：\n{}",
+            limited(&owner_messages.join("\n\n"), 8_000)
+        ));
+    }
+    sections.push(format!(
+        "本轮投递内容：\n{}",
+        limited(&current.pending_prompt, 18_000)
+    ));
     if !history.trim().is_empty() {
         sections.push(format!("本群最近聊天（仅作上下文）：\n{history}"));
     }
@@ -348,6 +375,11 @@ pub(super) fn build_prompt(
         &explicit_refs,
     ) {
         sections.push(wiki_ctx);
+    }
+    if let Ok(Some(shared_ctx)) =
+        crate::relay_client::build_group_shared_context(store, &current.conversation_id)
+    {
+        sections.push(shared_ctx);
     }
     if let Some(rollover) = crate::context_governance::take_pending_rollover_context(
         &current.conversation_id,

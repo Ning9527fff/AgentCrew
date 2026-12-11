@@ -18,7 +18,8 @@ pub fn save(
     let valid = match agent {
         "codex" | "claude" => well_formed,
         "deepseek" => matches!(effort, "off" | "low" | "high" | "max"),
-        _ => false,
+        // Any other provider has no level list to check against, so only the shape is checked.
+        _ => well_formed,
     };
     if !valid || model.is_empty() {
         return Err("请选择有效的思考模式。".into());

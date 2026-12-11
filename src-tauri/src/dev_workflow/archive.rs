@@ -115,7 +115,8 @@ pub(super) fn restore_project(store: &Store, project_id: &str) -> Result<DevProj
 /// The only mirrored file that is written back executable.
 const EXECUTABLE_SCRIPT_PATH: &str = ".agents/scripts/snapshot.sh";
 
-/// Refuses to archive while any dev session of the project has a running task.
+/// Refuses to archive while any dev session of the project has a running task
+/// or a contract the orchestrator still advances.
 fn ensure_sessions_idle(store: &Store, project_id: &str) -> Result<(), String> {
     let sessions = store::list_sessions(store, project_id)?;
     if sessions.is_empty() {
@@ -128,7 +129,10 @@ fn ensure_sessions_idle(store: &Store, project_id: &str) -> Result<(), String> {
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     for session in &sessions {
         let session_busy = crate::project_sessions::session_busy(&tx, &session.id)?;
-        if session_busy || crate::delegation::has_active(store, &session.id)? {
+        if session_busy
+            || crate::delegation::has_active(store, &session.id)?
+            || super::contracts::has_pending_contract(store, &session.id)?
+        {
             return Err(format!(
                 "请先完成或停止开发会话“{}”的任务，再归档。",
                 session.name

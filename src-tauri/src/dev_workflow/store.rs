@@ -207,6 +207,12 @@ fn role_mode(candidate_count: usize) -> Result<&'static str, String> {
     }
 }
 
+/// Returns the group id to store in `dev_sessions.group_id` and the ids of the
+/// agents a role may be bound to. The group id is the top-level parent of the
+/// given group or group session, or `None` when no group is given. With a group
+/// the candidates are its members that pass `ensure_enabled`; without one they
+/// are the enabled, active agents of this machine with a supported provider.
+/// A group bound to another project is an error.
 fn candidate_agents(
     store: &Store,
     project_id: &str,
@@ -376,6 +382,64 @@ pub(super) fn get_project(store: &Store, project_id: &str) -> Result<DevProject,
     read_project(&connection, project_id)
 }
 
+pub(super) fn get_session(store: &Store, id: &str) -> Result<DevSession, String> {
+    let connection = store.connect()?;
+    read_session(&connection, id)
+}
+
+pub(crate) fn verify_dev_session(
+    store: &Store,
+    project_id: &str,
+    id: &str,
+) -> Result<bool, String> {
+    let exists: Option<String> = store
+        .connect()?
+        .query_row(
+            "SELECT project_id FROM dev_sessions WHERE conversation_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match exists {
+        Some(bound_project) if bound_project == project_id => Ok(true),
+        Some(_) => Err("会话不存在或不属于当前项目。".into()),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn ensure_dev_session_open(store: &Store, conversation: &str) -> Result<(), String> {
+    let archived: Option<bool> = store
+        .connect()?
+        .query_row(
+            "SELECT archived FROM dev_sessions WHERE conversation_id=?1",
+            [conversation],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if archived == Some(true) {
+        Err("开发会话已归档，请恢复后再发送消息。".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn dev_session_project_id(
+    store: &Store,
+    conversation: &str,
+) -> Result<Option<String>, String> {
+    store
+        .connect()?
+        .query_row(
+            "SELECT project_id FROM dev_sessions WHERE conversation_id=?1",
+            [conversation],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
 pub(super) fn list_sessions(store: &Store, project_id: &str) -> Result<Vec<DevSession>, String> {
     let connection = store.connect()?;
     read_project(&connection, project_id)?;
@@ -492,9 +556,10 @@ pub(super) fn update_session(
     archived: bool,
 ) -> Result<DevSession, String> {
     let name = validate_name(name)?;
-    // has_active takes its own connection, so it runs before the write transaction
-    // instead of inside it.
+    // has_active and has_pending_contract take their own connections, so they run
+    // before the write transaction instead of inside it.
     let has_active_delegation = archived && crate::delegation::has_active(store, id)?;
+    let has_pending_contract = archived && super::contracts::has_pending_contract(store, id)?;
 
     let mut connection = store.connect()?;
     let tx = connection
@@ -510,7 +575,11 @@ pub(super) fn update_session(
         .map_err(|e| e.to_string())?;
     let was_archived = was_archived.ok_or("会话不属于当前开发项目。")?;
     let is_archiving = archived && !was_archived;
-    if is_archiving && (has_active_delegation || crate::project_sessions::session_busy(&tx, id)?) {
+    if is_archiving
+        && (has_active_delegation
+            || has_pending_contract
+            || crate::project_sessions::session_busy(&tx, id)?)
+    {
         return Err("请先完成或停止本会话的任务，再归档。".into());
     }
     tx.execute(

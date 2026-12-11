@@ -6,6 +6,8 @@ import Avatar from "../../components/Avatar";
 import Dialog from "../../components/Dialog";
 import MessageBody, { primeAttachmentPreview } from "./MessageBody";
 import TaskResults from "./TaskResults";
+import GroupCollabModal from "./GroupCollabModal";
+import SubagentEvolutionModal from "./SubagentEvolutionModal";
 import TaskActivity from "./TaskActivity";
 import TurnDiffCard from "./TurnDiffCard";
 import TurnDiffDrawer, { type FilePreviewTarget, type TurnDiffOption } from "./TurnDiffDrawer";
@@ -46,6 +48,15 @@ import {
 } from "../wiki/api";
 import WikiPickerPopover from "../wiki/WikiPickerPopover";
 import WikiArchiveDialog from "../wiki/WikiArchiveDialog";
+import {
+  getRelayGroupStatus,
+  RELAY_AVAILABILITY_MAP,
+  RELAY_CAPABILITY_LABELS,
+  RELAY_ROOM_MODE_LABELS,
+  requestOpenRelaySettingsTab,
+  subscribeRelayStatus,
+  type SharedGroupStatus,
+} from "./relayApi";
 
 interface Props {
   scope: Scope; scopeKey: string; title: string; group?: Group; project?: Project; agent?: string;
@@ -306,6 +317,41 @@ export default function ChatStage(p: Props) {
     return () => { cancelled = true; };
   }, [wikiConversationId, wikiRefreshTick]);
 
+  const [relayStatus, setRelayStatus] = useState<SharedGroupStatus | null>(null);
+
+  useEffect(() => {
+    const gid = group?.id;
+    if (!gid) {
+      setRelayStatus(null);
+      return;
+    }
+    let active = true;
+    const loadRelay = () => {
+      void getRelayGroupStatus(gid)
+        .then(status => {
+          if (active) setRelayStatus(status);
+        })
+        .catch(() => {
+          if (active) setRelayStatus(null);
+        });
+    };
+    loadRelay();
+    const unsubscribe = subscribeRelayStatus(changedGroupId => {
+      if (!changedGroupId || changedGroupId === gid) {
+        loadRelay();
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [group?.id]);
+
+  function openRelaySettings() {
+    requestOpenRelaySettingsTab();
+    onSettings();
+  }
+
   const boundWikiSourceIds = useMemo(() => {
     if (group || scope.projectId) {
       if (!explicitWikiBinding || explicitWikiBinding.source_id === WIKI_BINDING_NONE) return [];
@@ -361,6 +407,8 @@ export default function ChatStage(p: Props) {
   const [previewFile, setPreviewFile] = useState<FilePreviewTarget | null>(null);
   const [diffRefresh, setDiffRefresh] = useState(0);
   const [resultsOpen, setResultsOpen] = useState(false);
+  const [collabOpen, setCollabOpen] = useState(false);
+  const [evolutionOpen, setEvolutionOpen] = useState(false);
   const [sessionMenu, setSessionMenu] = useState(false);
   const sessionMenuRef = useRef<HTMLDivElement>(null);
   const gitWorkspacePath = project?.primary_root ?? snapshot.session?.workspace_path ?? "";
@@ -1123,6 +1171,7 @@ export default function ChatStage(p: Props) {
     } finally { setSending(false); }
   }
   async function action(command: string, args: Record<string, unknown> = {}, reportFailure = false) {
+    if (!desktop) return;
     setActing(true); setError(null);
     try { await invoke(command, { ...scope, ...args }); await onRefresh(); }
     catch (cause) { setError(String(cause)); if (reportFailure) throw cause; } finally { setActing(false); }
@@ -1152,8 +1201,10 @@ export default function ChatStage(p: Props) {
     });
   }
   return <section className={`chat-stage ${(p.session || p.isDraft) ? "session-chat" : ""}`} aria-label={title}>
+    {collabOpen && group && <GroupCollabModal groupId={group.id} groupName={group.name} relayStatus={relayStatus} members={members} collaborationModels={p.collaborationModels} onOpenRelaySettings={() => { setCollabOpen(false); openRelaySettings(); }} onRefresh={onRefresh} onClose={() => setCollabOpen(false)} notify={notify} />}
+    {evolutionOpen && <SubagentEvolutionModal conversationId={snapshot.conversation_id || scope.sessionId || scope.groupId || scope.projectId || agent} conversationTitle={title} isGroup={!!group} onClose={() => setEvolutionOpen(false)} />}
     {resultsOpen && group && scope.groupId && <TaskResults groupId={scope.groupId} latestTask={task} acting={acting} members={members} onClose={() => setResultsOpen(false)} notify={notify} onAction={async value => { if (!task) throw new Error("任务不存在，请刷新后重试。"); await action("group_task_control", { taskId: task.id, action: value }, true); }} />}
-    {(p.session || p.isDraft) && group ? <header className="chat-header session-chat-header"><div className="session-chat-lead">{p.sidebarControls}<div className="session-chat-heading"><div className="session-breadcrumb"><button onClick={p.onGroups}><Icon name="group" size={12} />所有群聊</button><span>/</span><span>{group.name}</span><Icon name="right" size={12} /><span>{project?.name ?? "群专用目录"}</span></div><h1 title={title}><span className="session-heading-name">{title}</span>{p.session?.archived && <span className="session-archived-badge">已归档</span>}</h1></div></div><div className="chat-header-actions">{p.onOpenGit && hasGitHistory && <button type="button" className="outline-button" onClick={() => p.onOpenGit?.(gitWorkspacePath || undefined)} title="查看代码变更与 Git (⌘G)"><Icon name="diff" size={16} />代码变更</button>}<button className={`members-trigger ${panel === "members" ? "selected" : ""}`} onClick={() => setPanel(panel === "members" ? null : "members")} aria-label="查看聊天成员"><span className="stacked-avatars">{members.map(id => <Avatar agent={id} small key={id} />)}</span>{members.length} 位 Agent · 你</button>{p.headerExtra}{p.session ? <div className="session-menu-control" ref={sessionMenuRef}><button className="icon-button" aria-label="会话操作" aria-expanded={sessionMenu} aria-controls="session-actions" onClick={() => setSessionMenu(!sessionMenu)}><Icon name="more" size={18} /></button>{sessionMenu && <div className="session-actions" id="session-actions"><button onClick={() => { setSessionMenu(false); p.onRenameSession?.(); }}>重命名会话</button><button disabled={p.sessionSaving || taskControllable} title={taskControllable ? "请先完成或停止当前任务" : undefined} onClick={() => { setSessionMenu(false); p.onArchiveSession?.(); }}>{p.session.archived ? "恢复会话" : "归档会话"}</button><button className="destructive-action" disabled={p.sessionSaving || taskControllable} onClick={() => { setSessionMenu(false); p.onDeleteSession?.(); }}>删除会话</button><hr /><button onClick={() => { setSessionMenu(false); setResultsOpen(true); }}>任务结果</button><button onClick={() => { setSessionMenu(false); onInvite(); }}>群设置</button><button onClick={() => { setSessionMenu(false); onSettings(); }}>连接与设置</button></div>}</div> : <button className="icon-button" aria-label="群设置" onClick={onInvite}><Icon name="settings" size={17} /></button>}</div></header> : <header className="chat-header"><div className="chat-title">{p.sidebarControls}<Avatar agent={group ? "group" : agent} /><div><h1 title={title}>{title}{!group && <span className="node-badge">本地节点</span>}{p.session?.archived && <span className="session-archived-badge">已归档</span>}</h1><p><span className={`presence-dot ${ready ? "connected" : ""}`} />{group ? project ? `关联项目 · ${project.name}` : "本机协作群 · 独立上下文" : project ? project.name : `${agentName(agent)} · 本地节点`}</p></div></div><div className="chat-header-actions">{p.onOpenGit && hasGitHistory && <button type="button" className="outline-button" onClick={() => p.onOpenGit?.(gitWorkspacePath || undefined)} title="查看代码变更与 Git (⌘G)"><Icon name="diff" size={16} />代码变更</button>}<button className={`members-trigger ${panel === "members" ? "selected" : ""}`} onClick={() => setPanel(panel === "members" ? null : "members")} aria-label="查看聊天成员"><span className="stacked-avatars">{sessionMembers.map(id => <Avatar agent={id} small key={id} />)}</span><span>{sessionMembers.length} 位 Agent<span className="members-human"> · 你</span></span><Icon name="down" size={14} /></button>{group && <button type="button" className="outline-button task-results-trigger" onClick={() => setResultsOpen(true)}><Icon name="file" size={17} />任务结果</button>}{group && <button className="outline-button invite-button" onClick={onInvite}><Icon name="settings" size={17} />群设置</button>}{p.headerExtra}{p.session ? <div className="session-menu-control" ref={sessionMenuRef}><button className="icon-button" aria-label="会话操作" aria-expanded={sessionMenu} aria-controls="session-actions" onClick={() => setSessionMenu(!sessionMenu)}><Icon name="more" size={18} /></button>{sessionMenu && <div className="session-actions" id="session-actions"><button onClick={() => { setSessionMenu(false); p.onRenameSession?.(); }}>重命名会话</button><button disabled={p.sessionSaving || busy} title={busy ? "请先完成或停止当前任务" : undefined} onClick={() => { setSessionMenu(false); p.onArchiveSession?.(); }}>{p.session.archived ? "恢复会话" : "归档会话"}</button><button className="destructive-action" disabled={p.sessionSaving || busy} onClick={() => { setSessionMenu(false); p.onDeleteSession?.(); }}>删除会话</button><hr /><button onClick={() => { setSessionMenu(false); onSettings(); }}>连接与设置</button></div>}</div> : <button className="icon-button" aria-label="连接与设置" onClick={onSettings}><Icon name="more" /></button>}</div></header>}
+    {(p.session || p.isDraft) && group ? <header className="chat-header session-chat-header"><div className="session-chat-lead">{p.sidebarControls}<div className="session-chat-heading"><div className="session-breadcrumb"><button onClick={p.onGroups}><Icon name="group" size={12} />所有群聊</button><span>/</span><span>{group.name}</span><Icon name="right" size={12} /><span>{project?.name ?? "群专用目录"}</span></div><h1 title={title}><span className="session-heading-name">{title}</span>{p.session?.archived && <span className="session-archived-badge">已归档</span>}</h1></div></div><div className="chat-header-actions">{relayStatus && <button type="button" className="outline-button relay-room-badge" onClick={openRelaySettings} aria-label="打开共享协作设置" title={`RoomID: ${relayStatus.room_id} · 点击管理共享协作`}><Icon name="group" size={15} /><span>{`共享房间 · ${relayStatus.room_name} · 邀请码 ${relayStatus.invite_code}`}</span></button>}<button type="button" className="outline-button group-collab-trigger" onClick={() => setCollabOpen(true)} aria-label="打开协作看板"><Icon name="thought" size={16} />协作看板</button><button type="button" className="outline-button subagent-evolution-trigger" onClick={() => setEvolutionOpen(true)} aria-label="打开子代理演进视图"><Icon name="gitBranch" size={16} />子代理演进</button>{p.onOpenGit && hasGitHistory && <button type="button" className="outline-button" onClick={() => p.onOpenGit?.(gitWorkspacePath || undefined)} title="查看代码变更与 Git (⌘G)"><Icon name="diff" size={16} />代码变更</button>}<button className={`members-trigger ${panel === "members" ? "selected" : ""}`} onClick={() => setPanel(panel === "members" ? null : "members")} aria-label="查看聊天成员"><span className="stacked-avatars">{members.map(id => <Avatar agent={id} small key={id} />)}</span>{members.length} 位 Agent{relayStatus && relayStatus.peers.length > 0 ? ` · ${relayStatus.peers.length} 已挂载` : ""} · 你</button>{p.headerExtra}{p.session ? <div className="session-menu-control" ref={sessionMenuRef}><button className="icon-button" aria-label="会话操作" aria-expanded={sessionMenu} aria-controls="session-actions" onClick={() => setSessionMenu(!sessionMenu)}><Icon name="more" size={18} /></button>{sessionMenu && <div className="session-actions" id="session-actions"><button onClick={() => { setSessionMenu(false); p.onRenameSession?.(); }}>重命名会话</button><button disabled={p.sessionSaving || taskControllable} title={taskControllable ? "请先完成或停止当前任务" : undefined} onClick={() => { setSessionMenu(false); p.onArchiveSession?.(); }}>{p.session.archived ? "恢复会话" : "归档会话"}</button><button className="destructive-action" disabled={p.sessionSaving || taskControllable} onClick={() => { setSessionMenu(false); p.onDeleteSession?.(); }}>删除会话</button><hr /><button onClick={() => { setSessionMenu(false); setResultsOpen(true); }}>任务结果</button><button onClick={() => { setSessionMenu(false); onInvite(); }}>群设置</button><button onClick={() => { setSessionMenu(false); openRelaySettings(); }}>共享协作</button><button onClick={() => { setSessionMenu(false); onSettings(); }}>连接与设置</button></div>}</div> : <button className="icon-button" aria-label="群设置" onClick={onInvite}><Icon name="settings" size={17} /></button>}</div></header> : <header className="chat-header"><div className="chat-title">{p.sidebarControls}<Avatar agent={group ? "group" : agent} /><div><h1 title={title}>{title}{!group && <span className="node-badge">本地节点</span>}{p.session?.archived && <span className="session-archived-badge">已归档</span>}</h1><p><span className={`presence-dot ${ready ? "connected" : ""}`} />{group ? project ? `关联项目 · ${project.name}` : "本机协作群 · 独立上下文" : project ? project.name : `${agentName(agent)} · 本地节点`}</p></div></div><div className="chat-header-actions">{group && relayStatus && <button type="button" className="outline-button relay-room-badge" onClick={openRelaySettings} aria-label="打开共享协作设置" title={`RoomID: ${relayStatus.room_id} · 点击管理共享协作`}><Icon name="group" size={15} /><span>{`共享房间 · ${relayStatus.room_name} · 邀请码 ${relayStatus.invite_code}`}</span></button>}{p.onOpenGit && hasGitHistory && <button type="button" className="outline-button" onClick={() => p.onOpenGit?.(gitWorkspacePath || undefined)} title="查看代码变更与 Git (⌘G)"><Icon name="diff" size={16} />代码变更</button>}<button className={`members-trigger ${panel === "members" ? "selected" : ""}`} onClick={() => setPanel(panel === "members" ? null : "members")} aria-label="查看聊天成员"><span className="stacked-avatars">{sessionMembers.map(id => <Avatar agent={id} small key={id} />)}</span><span>{sessionMembers.length} 位 Agent{group && relayStatus && relayStatus.peers.length > 0 ? ` · ${relayStatus.peers.length} 已挂载` : ""}<span className="members-human"> · 你</span></span><Icon name="down" size={14} /></button><button type="button" className="outline-button subagent-evolution-trigger" onClick={() => setEvolutionOpen(true)} aria-label="打开子代理演进视图"><Icon name="gitBranch" size={17} />子代理演进</button>{group && <button type="button" className="outline-button group-collab-trigger" onClick={() => setCollabOpen(true)} aria-label="打开协作看板"><Icon name="thought" size={17} />协作看板</button>}{group && <button type="button" className="outline-button task-results-trigger" onClick={() => setResultsOpen(true)}><Icon name="file" size={17} />任务结果</button>}{group && <button className="outline-button invite-button" onClick={onInvite}><Icon name="settings" size={17} />群设置</button>}{p.headerExtra}{p.session ? <div className="session-menu-control" ref={sessionMenuRef}><button className="icon-button" aria-label="会话操作" aria-expanded={sessionMenu} aria-controls="session-actions" onClick={() => setSessionMenu(!sessionMenu)}><Icon name="more" size={18} /></button>{sessionMenu && <div className="session-actions" id="session-actions"><button onClick={() => { setSessionMenu(false); p.onRenameSession?.(); }}>重命名会话</button><button disabled={p.sessionSaving || busy} title={busy ? "请先完成或停止当前任务" : undefined} onClick={() => { setSessionMenu(false); p.onArchiveSession?.(); }}>{p.session.archived ? "恢复会话" : "归档会话"}</button><button className="destructive-action" disabled={p.sessionSaving || busy} onClick={() => { setSessionMenu(false); p.onDeleteSession?.(); }}>删除会话</button><hr /><button onClick={() => { setSessionMenu(false); onSettings(); }}>连接与设置</button></div>}</div> : <button className="icon-button" aria-label="连接与设置" onClick={onSettings}><Icon name="more" /></button>}</div></header>}
     <div className={`chat-stage-body ${panel === "diff" ? "with-diff-panel" : panel ? "with-panel" : ""}`}><div className="chat-main">
       <div className={`message-feed-shell ${timelineTurns.length >= 2 ? "has-timeline" : ""}`} ref={feedShell}>
       <TurnTimeline
@@ -1303,7 +1354,17 @@ export default function ChatStage(p: Props) {
           <span className={`presence-dot ${busy ? "connected" : ""}`} /><span className="chat-status-text">{group && task?.members?.length && task.status === "running" && !error && !snapshot.approvals.length ? "群任务正在处理" : agentUnavailable ? agentUnavailableText : p.session?.archived ? "会话已归档，恢复后可继续讨论" : stateText}{task && task.queued_count > 0 ? ` · ${task.queued_count} 项待处理` : ""}{!group && queuedMessages.length > 0 ? ` · ${queuedMessages.length} 条排队${pausedQueueCount > 0 ? "（已暂停）" : ""}` : ""}</span>
           {(attention || standardApprovals.length > 0) && <button type="button" className="status-detail-button" onClick={() => setPanel("status")}>{standardApprovals.length ? "查看请求" : "查看详情"}</button>}
         </div>
-        {group && (busy || taskControllable || attention) && <GroupMemberStatus snapshot={snapshot} members={members} />}
+        {group && (busy || taskControllable || attention) && (
+          <GroupMemberStatus
+            snapshot={snapshot}
+            members={members}
+            acting={acting || sending}
+            onRetryMember={memberAgent => {
+              if (!task) return;
+              void action("group_task_control", { taskId: task.id, action: `retry_${memberAgent}` }, true);
+            }}
+          />
+        )}
         {userInputRequests.length > 0 && (
           <UserInputCard
             request={userInputRequests[0]}
@@ -1551,13 +1612,84 @@ export default function ChatStage(p: Props) {
       />
     ) : panel && <aside className="detail-panel" aria-label={panel === "members" ? "聊天成员" : "运行状态"}>
       <div className="panel-heading"><h2>{panel === "members" ? "聊天成员" : "运行状态"}</h2><button className="icon-button" aria-label="关闭详情" onClick={() => setPanel(null)}><Icon name="close" size={17} /></button></div>
-      {panel === "members" ? group ? <GroupMembers group={group} onUpdated={updated => { p.onGroupUpdated?.(updated); notify("群成员已更新"); }} onSettings={onInvite} /> : <><p className="panel-caption">1 位主负责人 · 1 位成员</p><div className="person-row"><Avatar agent="me" small /><div><strong>我</strong><small>本机用户</small></div><span className="availability ready">你</span></div><div className="person-row" key={agent}><Avatar agent={agent} small /><div><strong>{agentName(agent)}</strong><small>{agents.find(a => a.id === agent)?.description}</small></div><span className="availability ready">{probe ? "已就绪" : "主负责人"}</span></div>{mentionSourceMembers.length > 0 && <div className="panel-subsection"><p className="panel-caption">可按需委派的本机 Agent（未加入会话）</p>{mentionSourceMembers.map(id => <div className="person-row" key={id}><Avatar agent={id} small /><div><strong>{agentName(id)}</strong><small>{agents.find(a => a.id === id)?.description}</small></div><span className="availability">可 @ 委派</span></div>)}</div>}<div className="panel-note"><Icon name="shield" /><p>单聊上下文仅由主 Agent 维护；按需委派的子任务在独立上下文中运行，不会拉入群聊。</p></div></> : <>
+      {panel === "members" ? group ? <>
+        <GroupMembers group={group} onUpdated={updated => { p.onGroupUpdated?.(updated); notify("群成员已更新"); }} onSettings={onInvite} />
+        <div className="panel-subsection relay-members-section">
+          {relayStatus ? (
+            <>
+              <p className="panel-caption">
+                {`共享房间 · ${relayStatus.room_name}（${RELAY_ROOM_MODE_LABELS[relayStatus.room_mode] ?? relayStatus.room_mode}）· 邀请码 ${relayStatus.invite_code}`}
+              </p>
+              {relayStatus.peers.length > 0 ? (
+                relayStatus.peers.map(peer => {
+                  const avail = RELAY_AVAILABILITY_MAP[peer.availability] ?? {
+                    label: peer.availability,
+                    ready: false,
+                  };
+                  return (
+                    <div className="person-row" key={peer.address}>
+                      <Avatar agent={peer.provider_kind} small label={peer.agent_display_name} />
+                      <div>
+                        <strong>{peer.address}</strong>
+                        <small>
+                          {`${peer.user_display_name} · ${peer.agent_display_name}`}
+                          {peer.model_hint ? ` · ${peer.model_hint}` : ""}
+                        </small>
+                        {peer.capabilities.length > 0 && (
+                          <div className="provider-caps" style={{ marginTop: 4 }}>
+                            {peer.capabilities.map(cap => (
+                              <span className="provider-cap-pill" key={cap}>
+                                {RELAY_CAPABILITY_LABELS[cap] ?? cap}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <span className={`availability ${avail.ready ? "ready" : ""}`}>
+                        {avail.label}
+                      </span>
+                    </div>
+                  );
+                })
+              ) : (
+                <p className="panel-caption">房间内暂未挂载 @handle/agent 成员。</p>
+              )}
+            </>
+          ) : (
+            <p className="panel-caption">本群尚未绑定独立 Relay 共享协作房间。</p>
+          )}
+          <button
+            type="button"
+            className="outline-button panel-add"
+            aria-label="打开共享协作设置"
+            onClick={openRelaySettings}
+          >
+            <Icon name="group" size={16} />
+            <span>{relayStatus ? "管理共享协作房间" : "绑定共享协作房间"}</span>
+          </button>
+        </div>
+      </> : <><p className="panel-caption">1 位主负责人 · 1 位成员</p><div className="person-row"><Avatar agent="me" small /><div><strong>我</strong><small>本机用户</small></div><span className="availability ready">你</span></div><div className="person-row" key={agent}><Avatar agent={agent} small /><div><strong>{agentName(agent)}</strong><small>{agents.find(a => a.id === agent)?.description}</small></div><span className="availability ready">{probe ? "已就绪" : "主负责人"}</span></div>{mentionSourceMembers.length > 0 && <div className="panel-subsection"><p className="panel-caption">可按需委派的本机 Agent（未加入会话）</p>{mentionSourceMembers.map(id => <div className="person-row" key={id}><Avatar agent={id} small /><div><strong>{agentName(id)}</strong><small>{agents.find(a => a.id === id)?.description}</small></div><span className="availability">可 @ 委派</span></div>)}</div>}<div className="panel-note"><Icon name="shield" /><p>单聊上下文仅由主 Agent 维护；按需委派的子任务在独立上下文中运行，不会拉入群聊。</p></div></> : <>
         {group && task && <div className="collaboration-card" aria-label="协作任务">
           <div className="collaboration-heading"><strong>{taskLabels[task.status] ?? task.status}</strong><span>已执行 {task.turn_count} 次{task.queued_count > 0 ? ` · ${task.queued_count} 条待处理` : ""}</span></div>
           <p className="collaboration-objective" title={task.objective}>{task.objective}</p>
           <details><summary>任务与模型</summary><p>任务：{task.id}</p><div>{task.members?.map(member=><p key={member.agent}>{agentName(member.agent)}：{member.model || "未选择模型"}</p>)}</div><p>交接和文件依据可在“任务结果”中查看。本轮回复不代表已验证通过，完成与否由你确认。</p></details>
           {task.error && <p className="collaboration-reason">{task.error}</p>}
           <div className="collaboration-actions"><button type="button" className="outline-button" onClick={() => setResultsOpen(true)}>查看任务结果</button>
+            {!["cancelling", "cancelled", "completed"].includes(task.status) &&
+              task.members
+                ?.filter(member => members.includes(member.agent) && (member.status === "blocked" || member.status === "interrupted"))
+                .map(member => (
+                  <button
+                    type="button"
+                    className="outline-button"
+                    key={`retry-${member.agent}`}
+                    disabled={acting || !desktop}
+                    aria-label={`重试 ${agentName(member.agent)}`}
+                    onClick={() => void action("group_task_control", { taskId: task.id, action: `retry_${member.agent}` }, true)}
+                  >
+                    重试 {agentName(member.agent)}
+                  </button>
+                ))}
             {task.status === "running" && <button type="button" className="outline-button" disabled={acting} onClick={() => action("group_task_control", { taskId: task.id, action: "pause" })}>暂停接力</button>}
             {task.status === "paused" && <button type="button" className="outline-button" disabled={acting} onClick={() => action("group_task_control", { taskId: task.id, action: "resume" })}>继续接力</button>}
             {["running", "paused", "cancelling"].includes(task.status) && <button type="button" className="outline-button" disabled={acting || task.status === "cancelling"} onClick={() => action("group_task_control", { taskId: task.id, action: "cancel" })}>停止</button>}

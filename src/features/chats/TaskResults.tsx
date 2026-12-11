@@ -80,6 +80,9 @@ export default function TaskResults({ groupId, latestTask, acting, members, onCl
 
   const latest = data?.task.id === latestTask?.id;
   const reviewable = latest && !!latestTask && ["idle", "awaiting_review"].includes(latestTask.status);
+  const retryableMembers = latest && !!latestTask && !["cancelling", "cancelled", "completed"].includes(latestTask.status)
+    ? (latestTask.members ?? []).filter(member => members.includes(member.agent) && (member.status === "blocked" || member.status === "interrupted"))
+    : [];
   const selectedStep = data?.steps.find(step => step.id === stepId) ?? data?.steps.at(-1);
   const finalStep = data ? [...data.steps].reverse().find(step => step.messages.some(message => message.role === "assistant")) : undefined;
   const reply = finalStep?.messages.filter(message => message.role === "assistant").map(message => message.text).join("\n\n");
@@ -93,6 +96,23 @@ export default function TaskResults({ groupId, latestTask, acting, members, onCl
       <div className="result-content" id="task-result-content" role="tabpanel" aria-labelledby={`result-tab-${tab}`}>
         {tab === "result" && <>
           <div className="result-note"><strong>{data.task.status === "completed" ? "用户已确认完成" : "尚未由用户验收"}</strong><p>{data.task.note ?? "继续发言沿用本任务。检查结果后可确认完成，或结束任务而不验收。"}</p><p>Agent 的完成说明不代表测试通过。文件复核是否充分，仍需结合实际读取记录判断。</p></div>
+          {retryableMembers.length > 0 && (
+            <div className="result-review-actions" role="group" aria-label="失败成员重试">
+              <span>有成员执行未完成或已中断，可单点重试（保留其他成员已完成结果）</span>
+              {retryableMembers.map(member => (
+                <button
+                  type="button"
+                  className="outline-button"
+                  disabled={acting || !desktop}
+                  key={`retry-${member.agent}`}
+                  aria-label={`重试 ${name(member.agent)}`}
+                  onClick={() => void act(`retry_${member.agent}`)}
+                >
+                  重试 {name(member.agent)}
+                </button>
+              ))}
+            </div>
+          )}
           <h3>{finalStep ? `${name(finalStep.agent)} · 第 ${finalStep.ordinal} 轮回复` : "暂无归档回复"}</h3>
           {reply ? <MessageBody text={reply} /> : <p className="panel-caption">当前轮次未归档，或这是新增记录功能前的任务。聊天原记录仍保留，不补造历史文件依据。</p>}
           {reviewable && <div className="result-review-actions"><span>按需发起实际文件复核</span>{members.filter(agent => members.includes(agent) && agent !== finalStep?.agent).map(agent => <button type="button" className="outline-button" disabled={acting} key={agent} onClick={() => void act(`review_${agent}`)}>请 {name(agent)} 复核</button>)}<button type="button" className="outline-button" disabled={acting} onClick={() => void act("close")}>结束任务，不验收</button><button type="button" className="primary" disabled={acting} onClick={() => void act("accept")}>确认完成</button><small>继续发言会沿用本任务。复核使用本任务模型与现有执行权限，并发送只读检查要求。</small></div>}

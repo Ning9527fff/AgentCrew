@@ -1,5 +1,6 @@
 use super::archive::{archive_project, restore_project};
 use super::config::{default_config, WorkflowConfig};
+use super::contracts::{self, DevContract};
 use super::materialize::{self, MaterializeReport};
 use super::render::render_workflow;
 use super::scan::{scan_project, ScanSummary};
@@ -219,6 +220,23 @@ pub async fn dev_workflow_artifact_read(
     run_blocking(app, move |_, store| {
         store::artifact_content(store, &project_id, &rel_path)?
             .ok_or_else(|| "文件不存在。".to_owned())
+    })
+    .await
+}
+
+/// Re-queues an interrupted development contract back to its previous coder or
+/// reviewer stage.
+#[tauri::command]
+pub async fn dev_contract_retry(
+    app: tauri::AppHandle,
+    contract_id: String,
+) -> Result<DevContract, String> {
+    run_blocking(app, move |app, store| {
+        let gate = app.state::<ExecutionGate>();
+        let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+        let contract = contracts::retry_interrupted_contract(store, &contract_id)?;
+        crate::events::emit_dev_sync();
+        Ok(contract)
     })
     .await
 }

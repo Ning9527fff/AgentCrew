@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import Dialog from "../../components/Dialog";
 import Avatar from "../../components/Avatar";
@@ -30,8 +30,13 @@ import {
 import { effortLabels } from "./reasoning";
 import { speedChoices } from "./speed";
 import WikiSettingsPanel from "../wiki/WikiSettingsPanel";
+import RelaySettingsPanel from "./RelaySettingsPanel";
+import {
+  consumeOpenRelaySettingsTab,
+  subscribeOpenRelaySettingsTab,
+} from "./relayApi";
 
-export type SettingsTab = "agents" | "defaults" | "usage" | "wiki";
+export type SettingsTab = "agents" | "defaults" | "usage" | "wiki" | "relay";
 
 interface Props {
   initialTab?: SettingsTab;
@@ -126,7 +131,9 @@ export default function SettingsDialog({
   onError,
   onClose,
 }: Props) {
-  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [openedToRelay] = useState(() => consumeOpenRelaySettingsTab());
+  const [tab, setTab] = useState<SettingsTab>(openedToRelay ? "relay" : initialTab);
+  const prevInitialTabRef = useRef(initialTab);
   const [defaultScope, setDefaultScope] = useState<ModelDefaultScope>("private");
   const [savingDefaultKey, setSavingDefaultKey] = useState<string | null>(null);
   const [autoCompact, setAutoCompact] = useState(true);
@@ -191,8 +198,19 @@ export default function SettingsDialog({
   }
 
   useEffect(() => {
-    setTab(initialTab);
+    if (prevInitialTabRef.current !== initialTab) {
+      prevInitialTabRef.current = initialTab;
+      setTab(initialTab);
+    }
   }, [initialTab]);
+
+  useEffect(() => {
+    return subscribeOpenRelaySettingsTab(() => {
+      if (consumeOpenRelaySettingsTab()) {
+        setTab("relay");
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (tab === "usage") {
@@ -313,10 +331,26 @@ export default function SettingsDialog({
             <Icon name="file" size={15} />
             <span className="settings-nav-label">知识库</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "relay"}
+            className={`settings-nav-item ${tab === "relay" ? "active" : ""}`}
+            onClick={() => setTab("relay")}
+          >
+            <Icon name="group" size={15} />
+            <span className="settings-nav-label">共享协作</span>
+          </button>
         </nav>
 
         <div className="settings-content" role="tabpanel">
-          {tab === "wiki" ? (
+          {tab === "relay" ? (
+            <RelaySettingsPanel
+              agents={agents}
+              probes={probes}
+              onError={onError}
+            />
+          ) : tab === "wiki" ? (
             <WikiSettingsPanel onError={onError} />
           ) : tab === "usage" ? (
             <UsageDashboard

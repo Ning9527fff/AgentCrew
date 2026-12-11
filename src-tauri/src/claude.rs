@@ -411,6 +411,18 @@ fn prepare_prompt(store: &Store, text: &str) -> PreparedPrompt {
     }
 }
 
+fn apply_session_persistence_args(
+    cmd: &mut Command,
+    ephemeral: bool,
+    resume_session_id: Option<&str>,
+) {
+    if ephemeral {
+        cmd.arg("--no-session-persistence");
+    } else if let Some(sid) = resume_session_id.filter(|s| !s.is_empty() && !s.starts_with("pending:")) {
+        cmd.args(["--resume", sid]);
+    }
+}
+
 fn logical_conversation(connection: &rusqlite::Connection, conversation: &str) -> String {
     if !conversation.starts_with("runtime:") {
         return conversation.to_owned();
@@ -686,16 +698,17 @@ impl Runtime {
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let resume_session_id = existing_thread
-            .as_deref()
-            .filter(|id| !id.starts_with("pending:"))
-            .map(str::to_owned);
-
-        let initial_thread = existing_thread.unwrap_or_else(|| format!("pending:{turn_id}"));
-
-        let logical_cid = {
+        let (logical_cid, ephemeral) = {
             let mut connection = store.connect()?;
             let logical_cid = logical_conversation(&connection, conversation);
+            let ephemeral = crate::codex::is_ephemeral_invocation(&logical_cid, role);
+            let initial_thread = if ephemeral {
+                format!("pending:{turn_id}")
+            } else {
+                existing_thread
+                    .clone()
+                    .unwrap_or_else(|| format!("pending:{turn_id}"))
+            };
             let tx = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
@@ -703,6 +716,7 @@ impl Runtime {
                 "INSERT INTO claude_sessions(conversation_id,thread_id,turn_id,model,runtime_version,workspace_path,status,error)
                  VALUES(?1,?2,?3,?4,?5,?6,'starting',NULL)
                  ON CONFLICT(conversation_id) DO UPDATE SET
+                   thread_id=excluded.thread_id,
                    turn_id=excluded.turn_id,
                    model=excluded.model,
                    runtime_version=excluded.runtime_version,
@@ -726,7 +740,16 @@ impl Runtime {
             .map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             crate::events::emit_conversation_sync(&logical_cid);
-            logical_cid
+            (logical_cid, ephemeral)
+        };
+
+        let resume_session_id = if ephemeral {
+            None
+        } else {
+            existing_thread
+                .as_deref()
+                .filter(|id| !id.starts_with("pending:"))
+                .map(str::to_owned)
         };
 
         let store_path = store.path.clone();
@@ -798,10 +821,7 @@ impl Runtime {
             }
 
             apply_reasoning_effort(&mut cmd, effort_owned.as_deref());
-
-            if let Some(ref sid) = resume_session_id {
-                cmd.args(["--resume", sid]);
-            }
+            apply_session_persistence_args(&mut cmd, ephemeral, resume_session_id.as_deref());
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -1383,5 +1403,45 @@ mod tests {
         assert_eq!(claude_context_window(&mu), 1_000_000);
         assert_eq!(claude_context_window(&json!({})), 0);
         assert_eq!(claude_context_window(&Value::Null), 0);
+    }
+
+    #[test]
+    fn applies_session_persistence_args_for_ephemeral_and_persistent_calls() {
+        for (cid, role) in [
+            ("group-1", "assignment"),
+            ("delegate-task-1", "user"),
+            ("dev-reviewer-round-1", "user"),
+        ] {
+            let ephemeral = crate::codex::is_ephemeral_invocation(cid, role);
+            assert!(ephemeral, "expected ephemeral for {cid}/{role}");
+            let mut cmd = Command::new("claude");
+            apply_session_persistence_args(&mut cmd, ephemeral, Some("old-session-123"));
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, vec!["--no-session-persistence"]);
+        }
+
+        for (cid, role) in [
+            ("dev-coder-round-1", "user"),
+            ("codex-personal", "user"),
+            ("project-session-1", "user"),
+            ("dev-session-main", "user"),
+        ] {
+            let ephemeral = crate::codex::is_ephemeral_invocation(cid, role);
+            assert!(!ephemeral, "expected persistent for {cid}/{role}");
+            let mut cmd_resume = Command::new("claude");
+            apply_session_persistence_args(&mut cmd_resume, ephemeral, Some("saved-session-456"));
+            let args_resume: Vec<String> = cmd_resume
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args_resume, vec!["--resume", "saved-session-456"]);
+
+            let mut cmd_fresh = Command::new("claude");
+            apply_session_persistence_args(&mut cmd_fresh, ephemeral, Some("pending:turn-1"));
+            assert_eq!(cmd_fresh.get_args().count(), 0);
+        }
     }
 }

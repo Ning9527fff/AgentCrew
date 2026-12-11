@@ -59,6 +59,9 @@ const COND_MIGRATION: &str = "迁移项目";
 const COND_EXISTING_COLLAB: &str = "有已有协作文件";
 const COND_ESCALATION_RAISES_BLOCKING: &str = "升档提高阻断";
 
+const CODER_SKILL_SUFFIX: &str = "coder";
+const COORDINATOR_SKILL_SUFFIX: &str = "review-coordinator";
+
 /// Topics generated once per language, next to the language's coding index.
 const LANGUAGE_TOPICS: [&str; 2] = ["style", "toolchain"];
 /// Topics generated only when the named condition holds.
@@ -212,11 +215,41 @@ fn has_condition(conditions: &[String], name: &str) -> bool {
     conditions.iter().any(|condition| condition == name)
 }
 
+/// Path of a skill file, relative to the root of the generated tree.
+fn skill_file_path(config: &WorkflowConfig, suffix: &str) -> String {
+    format!(".agents/skills/{}-{suffix}/SKILL.md", config.project)
+}
+
+/// The skill files the roles of a dev session are pointed to, relative to the
+/// root of the generated tree.
+pub(super) struct RoleSkillPaths {
+    pub coder: String,
+    /// Every review skill of the project's tier. The coordinator skill is left
+    /// out: the orchestrator does the coordinating, and one reviewer
+    /// conversation takes each of these roles in turn.
+    pub reviewer: Vec<String>,
+}
+
+pub(super) fn role_skill_paths(config: &WorkflowConfig) -> RoleSkillPaths {
+    let conditions = conditions(config);
+    let reviewer = skill_list(config, &conditions)
+        .into_iter()
+        .map(|(_, suffix)| suffix)
+        .filter(|suffix| !matches!(*suffix, CODER_SKILL_SUFFIX | COORDINATOR_SKILL_SUFFIX))
+        .map(|suffix| skill_file_path(config, suffix))
+        .collect();
+
+    RoleSkillPaths {
+        coder: skill_file_path(config, CODER_SKILL_SUFFIX),
+        reviewer,
+    }
+}
+
 /// Template path and skill name suffix of the Coder skill and each review skill.
 fn skill_list(config: &WorkflowConfig, conditions: &[String]) -> Vec<(&'static str, &'static str)> {
     let is_light_tier = config.tier == TIER_NAME_LIGHT;
     let mut skills = vec![
-        ("roles/coder.md", "coder"),
+        ("roles/coder.md", CODER_SKILL_SUFFIX),
         ("review/code-review.md", "code-review"),
         ("review/behavior-verification.md", "behavior-verification"),
     ];
@@ -224,7 +257,7 @@ fn skill_list(config: &WorkflowConfig, conditions: &[String]) -> Vec<(&'static s
         skills.push(("review/single-reviewer.md", "review"));
     }
     if !is_light_tier || has_condition(conditions, COND_LIGHT_ESCALATION) {
-        skills.push(("review/coordinator.md", "review-coordinator"));
+        skills.push(("review/coordinator.md", COORDINATOR_SKILL_SUFFIX));
     }
     if config.tier == TIER_NAME_STRICT {
         skills.push(("review/style-review.md", "style-review"));
@@ -287,7 +320,7 @@ fn plan_files<'a>(config: &'a WorkflowConfig, conditions: &[String]) -> Vec<Plan
 
     for (template_path, suffix) in skill_list(config, conditions) {
         files.push(planned(
-            format!(".agents/skills/{}-{suffix}/SKILL.md", config.project),
+            skill_file_path(config, suffix),
             template_path,
             None,
         ));

@@ -32,6 +32,9 @@ mod process;
 mod project_sessions;
 mod providers;
 mod reasoning;
+pub mod relay_client;
+pub mod relay_protocol;
+pub mod relay_server;
 mod schedules;
 mod skills;
 mod speed;
@@ -67,9 +70,11 @@ pub fn run() {
             api_agent::recover(&store)?;
             collaboration::recover(&store)?;
             delegation::recover(&store)?;
+            dev_workflow::recover(&store)?;
             chat_queue::recover(&store)?;
             schedules::recover(&store)?;
             pairing::recover(&store)?;
+            relay_client::recover(&store)?;
             app.manage(store);
             app.manage(codex::Runtime::default());
             app.manage(deepseek::Runtime::default());
@@ -257,7 +262,30 @@ pub fn run() {
             dev_workflow::dev_project_archive,
             dev_workflow::dev_project_restore,
             dev_workflow::dev_workflow_artifact_list,
-            dev_workflow::dev_workflow_artifact_read
+            dev_workflow::dev_workflow_artifact_read,
+            dev_workflow::dev_contract_retry,
+            relay_client::relay_account_list,
+            relay_client::relay_register,
+            relay_client::relay_login,
+            relay_client::relay_logout,
+            relay_client::relay_room_create,
+            relay_client::relay_room_join,
+            relay_client::relay_room_update_agents,
+            relay_client::relay_group_status,
+            relay_client::relay_sync_group,
+            relay_client::relay_dispatch_remote,
+            relay_client::relay_envelope_list,
+            relay_client::relay_idea_list,
+            relay_client::relay_idea_upsert,
+            relay_client::relay_idea_delete,
+            relay_client::relay_shared_doc_list,
+            relay_client::relay_shared_doc_upsert,
+            relay_client::relay_run_creator_subagent,
+            relay_client::relay_patch_list,
+            relay_client::relay_patch_check,
+            relay_client::relay_patch_apply,
+            relay_client::relay_patch_reject,
+            relay_client::subagent_evolution_snapshot
         ])
         .build(tauri::generate_context!())
         .expect("AgentCrew 启动失败，请检查本地数据目录和桌面运行环境")

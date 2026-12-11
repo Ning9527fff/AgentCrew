@@ -113,6 +113,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/034_delegated_task_mode.sql"),
     include_str!("../../migrations/035_usage_context_window.sql"),
     include_str!("../../migrations/036_dev_workflows.sql"),
+    include_str!("../../migrations/037_dev_contracts.sql"),
+    include_str!("../../migrations/038_multiplayer_relay.sql"),
 ];
 
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

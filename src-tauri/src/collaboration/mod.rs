@@ -890,6 +890,7 @@ pub fn start_scheduler(app: &tauri::AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let mut cleanup_at = 0;
+        let mut relay_tick_counter: u32 = 0;
         while !app
             .state::<crate::lifecycle::Lifecycle>()
             .exiting
@@ -942,8 +943,13 @@ pub fn start_scheduler(app: &tauri::AppHandle) {
                 }
             }
             crate::delegation::tick(&app);
+            crate::dev_workflow::tick(&app);
             crate::chat_queue::tick(&app);
             crate::schedules::tick(&app);
+            if relay_tick_counter % 5 == 0 {
+                crate::relay_client::tick(&app);
+            }
+            relay_tick_counter = relay_tick_counter.wrapping_add(1);
             std::thread::sleep(Duration::from_millis(600));
         }
     });
@@ -1260,7 +1266,7 @@ fn tick_with_app(
     }
     for agent in member_ids(store, id)? {
         let current = member_task(store, id, &agent)?;
-        if let Err(error) = tick_member(app, store, &current, snapshot, send) {
+        if let Err(error) = tick_member(app, store, &current, snapshot, send, cancel) {
             let latest_member = member_task(store, id, &agent).unwrap_or(current);
             finish_attempt(store, &latest_member, "interrupted_unknown", Some(&error))?;
             let error = match cancel(&latest_member) {
@@ -1286,12 +1292,62 @@ fn tick_with_app(
     finalize_if_quiescent(store, id)
 }
 
+fn try_retry_startup_timeout(
+    store: &Store,
+    current: &Task,
+    cancel: &impl Fn(&Task) -> Result<(), String>,
+) -> Result<bool, String> {
+    let connection = store.connect()?;
+    let target_input: Option<(i64, u32)> = match current.pending_source_message.as_deref() {
+        Some(msg_id) => connection
+            .query_row(
+                "SELECT id, retry_count FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 AND message_id=?3 ORDER BY id DESC LIMIT 1",
+                params![current.id, current.current_agent, msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?,
+        None => connection
+            .query_row(
+                "SELECT id, retry_count FROM group_task_inputs WHERE task_id=?1 AND target_agent=?2 ORDER BY id DESC LIMIT 1",
+                params![current.id, current.current_agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?,
+    };
+    let Some((input_id, retry_count)) = target_input else {
+        return Ok(false);
+    };
+    if retry_count >= 3 {
+        return Ok(false);
+    }
+    let _ = cancel(current);
+    finish_attempt(store, current, "failed", Some("启动超时，正在有限自动重试"))?;
+    task_results::finish(store, current, "failed")?;
+    let delay = [1, 3, 10][retry_count as usize];
+    connection
+        .execute(
+            "UPDATE group_task_inputs SET status='queued',attempt_id=NULL,owner_instance=NULL,lease_until=NULL,retry_count=retry_count+1,next_attempt_at=unixepoch()+?2 WHERE id=?1",
+            params![input_id, delay],
+        )
+        .map_err(|e| e.to_string())?;
+    member_status(
+        store,
+        current,
+        "idle",
+        Some("启动超时，正在有限自动重试"),
+    )?;
+    Ok(true)
+}
+
 fn tick_member(
     app: Option<&tauri::AppHandle>,
     store: &Store,
     current: &Task,
     snapshot: &impl Fn(&Task) -> Result<Value, String>,
     send: &impl Fn(&Task, &str) -> Result<(), String>,
+    cancel: &impl Fn(&Task) -> Result<(), String>,
 ) -> Result<(), String> {
     if current.status == "running" || current.thread_id.is_some() {
         let session = snapshot(current)?;
@@ -1323,6 +1379,9 @@ fn tick_member(
                 match observe_member_liveness(store, current, session["status"].as_str(), false)? {
                     LivenessDecision::StartupTimeout => {
                         clear_member_watch(&current.id, &current.current_agent);
+                        if try_retry_startup_timeout(store, current, cancel)? {
+                            return Ok(());
+                        }
                         return Err("启动超时（超过 60 秒未建立会话），已自动中断。".into());
                     }
                     LivenessDecision::WarnStalled => {
@@ -1358,6 +1417,9 @@ fn tick_member(
             match observe_member_liveness(store, current, session["status"].as_str(), has_thread)? {
                 LivenessDecision::StartupTimeout => {
                     clear_member_watch(&current.id, &current.current_agent);
+                    if !has_thread && try_retry_startup_timeout(store, current, cancel)? {
+                        return Ok(());
+                    }
                     return Err("启动超时（超过 60 秒未建立会话），已自动中断。".into());
                 }
                 LivenessDecision::WarnStalled => {
@@ -1597,6 +1659,142 @@ use mentions::*;
 use prompt::*;
 pub(crate) use prompt::git_output;
 
+pub(crate) fn retry_member(
+    store: &Store,
+    group: &str,
+    task_id: &str,
+    recipient: &str,
+) -> Result<(), String> {
+    let current = latest(store, group)?.ok_or("本群没有协作任务")?;
+    store.ensure_session_open(group)?;
+    if current.id != task_id {
+        return Err("此任务已不是本群最新任务，请刷新后操作。".into());
+    }
+    store.validate_group_target(group, recipient)?;
+    if let Some(ref pid) = store.group(group)?.project_id {
+        if crate::dev_workflow::is_project_busy(store, pid) {
+            return Err(json!({
+                "status": "blocked",
+                "blocked": true,
+                "project_id": pid,
+                "reason": "当前项目已有正在执行的 Coder 任务，为保证同一工作区单写者约束，本次发送已被阻断。",
+                "suggested_command": "agent_cancel"
+            })
+            .to_string());
+        }
+    }
+    if matches!(
+        current.status.as_str(),
+        "cancelling" | "cancelled" | "completed"
+    ) {
+        return Err("任务已结束或正在停止，当前操作不可用。".into());
+    }
+    let member = current
+        .members
+        .iter()
+        .find(|m| m.agent == recipient)
+        .ok_or("目标成员不在当前协作任务中。")?;
+    if !matches!(member.status.as_str(), "blocked" | "interrupted") {
+        return Err("该成员当前未处于失败或中断状态，无需重试。".into());
+    }
+    let mut connection = store.connect()?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let last_input: Option<(i64, String, String, String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT id, message_id, model, text, source_agent, resume_input_id
+             FROM group_task_inputs
+             WHERE task_id=?1 AND target_agent=?2
+             ORDER BY id DESC LIMIT 1",
+            params![current.id, recipient],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let fallback_model = if member.model.is_empty() {
+        model_for(store, &current.id, recipient).unwrap_or_default()
+    } else {
+        member.model.clone()
+    };
+    let (retry_msg_id, model, text, source_agent, resume_input_id) = match last_input {
+        Some((input_id, _msg_id, input_model, input_text, src_agent, resume_id)) => {
+            let effective_model = if input_model.is_empty() {
+                fallback_model
+            } else {
+                input_model
+            };
+            let effective_resume_id = if src_agent != "user" {
+                Some(resume_id.unwrap_or(input_id))
+            } else {
+                resume_id
+            };
+            (
+                format!("retry-{}", uuid::Uuid::new_v4()),
+                effective_model,
+                input_text,
+                src_agent,
+                effective_resume_id,
+            )
+        }
+        None => (
+            format!("retry-{}", uuid::Uuid::new_v4()),
+            fallback_model,
+            current.objective.clone(),
+            "user".to_owned(),
+            None,
+        ),
+    };
+    if model.is_empty() {
+        return Err("该 Agent 尚未选择模型，请先在群内向它发送消息。".into());
+    }
+    tx.execute(
+        "INSERT INTO group_task_inputs(task_id,message_id,target_agent,model,text,source_agent,status,generation,retry_count,resume_input_id)
+         VALUES(?1,?2,?3,?4,?5,?6,'queued',(SELECT generation FROM group_tasks WHERE id=?1),0,?7)",
+        params![
+            current.id,
+            retry_msg_id,
+            recipient,
+            model,
+            text,
+            source_agent,
+            resume_input_id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE group_task_members SET status='idle',error=NULL,thread_id=NULL,turn_id=NULL,pending_prompt='' WHERE task_id=?1 AND agent=?2",
+        params![current.id, recipient],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE group_tasks
+         SET status=CASE WHEN status IN ('blocked','interrupted','idle','paused','awaiting_review') THEN 'running' ELSE status END,
+             error=NULL,
+             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id=?1",
+        [&current.id],
+    )
+    .map_err(|e| e.to_string())?;
+    note(
+        &tx,
+        group,
+        &format!("已发起 {recipient} 单成员重试，其他成员已完成进度保留。"),
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    clear_member_watch(&current.id, recipient);
+    Ok(())
+}
+
 pub fn control(
     app: &tauri::AppHandle,
     store: &Store,
@@ -1604,6 +1802,10 @@ pub fn control(
     task_id: &str,
     action: &str,
 ) -> Result<Value, String> {
+    if let Some(recipient) = action.strip_prefix("retry_") {
+        retry_member(store, group, task_id, recipient)?;
+        return Ok(Value::Null);
+    }
     let current = latest(store, group)?.ok_or("本群没有协作任务")?;
     if action == "resume" || action.starts_with("review_") {
         store.ensure_session_open(group)?;

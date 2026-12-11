@@ -25,16 +25,16 @@ const MAX_MIRRORED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 const KIND_NORM: &str = "norm";
 const KIND_ADR: &str = "adr";
-const KIND_CONTRACT: &str = "contract";
+pub(super) const KIND_CONTRACT: &str = "contract";
 const KIND_REPORT: &str = "report";
 const KIND_OTHER: &str = "other";
 
 const DECISIONS_DIR: &str = ".agents/decisions/";
-const AGENT_RECORD_DIR: &str = ".agents/agentRecord/";
+pub(super) const AGENT_RECORD_DIR: &str = ".agents/agentRecord/";
 const INDEX_FILE_NAME: &str = "README.md";
 const DECISION_TEMPLATE_FILE_NAME: &str = "_template.md";
 const TEMPLATE_FILE_PREFIX: char = '_';
-const MARKDOWN_EXTENSION: &str = ".md";
+pub(super) const MARKDOWN_EXTENSION: &str = ".md";
 const CONTRACT_NUMBER_PREFIX: &str = "-T";
 
 pub(super) fn agentcrew_dir(root: &Path) -> PathBuf {

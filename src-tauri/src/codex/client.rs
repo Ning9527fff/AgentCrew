@@ -1,5 +1,24 @@
 use super::*;
 
+static EPHEMERAL_THREADS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
+pub(super) fn mark_ephemeral_thread(thread: &str) {
+    let mutex = EPHEMERAL_THREADS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = mutex.lock() {
+        set.insert(thread.to_owned());
+    }
+}
+
+pub(super) fn take_ephemeral_thread(thread: &str) -> bool {
+    let Some(mutex) = EPHEMERAL_THREADS.get() else {
+        return false;
+    };
+    mutex
+        .lock()
+        .map(|mut set| set.remove(thread))
+        .unwrap_or(false)
+}
+
 pub(super) struct Client {
     pub(super) child: Mutex<Child>,
     pub(super) input: Mutex<ChildStdin>,
@@ -582,13 +601,23 @@ impl Client {
                     .lock()
                     .unwrap()
                     .retain(|_, value| value["params"]["threadId"] != thread);
-                let root: Result<String,_> = connection.query_row("SELECT workspace_path FROM conversations c JOIN codex_sessions s ON c.id=s.conversation_id WHERE s.thread_id=?1",[thread],|row|row.get(0));
-                if let Ok(root) = root {
-                    if let Err(error) = crate::codex_sidebar::sync(&self.database, thread, &root) {
-                        let _ = connection.execute(
-                            "UPDATE codex_sessions SET error=COALESCE(error,?2) WHERE thread_id=?1",
-                            params![thread, format!("任务已结束；同步官方最近列表失败：{error}")],
-                        );
+                let is_ephemeral_thread = take_ephemeral_thread(thread);
+                if is_ephemeral_thread {
+                    let archive_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.write(json!({
+                        "id": archive_id,
+                        "method": "thread/archive",
+                        "params": { "threadId": thread }
+                    }));
+                } else {
+                    let root: Result<String,_> = connection.query_row("SELECT workspace_path FROM conversations c JOIN codex_sessions s ON c.id=s.conversation_id WHERE s.thread_id=?1",[thread],|row|row.get(0));
+                    if let Ok(root) = root {
+                        if let Err(error) = crate::codex_sidebar::sync(&self.database, thread, &root) {
+                            let _ = connection.execute(
+                                "UPDATE codex_sessions SET error=COALESCE(error,?2) WHERE thread_id=?1",
+                                params![thread, format!("任务已结束；同步官方最近列表失败：{error}")],
+                            );
+                        }
                     }
                 }
             }
