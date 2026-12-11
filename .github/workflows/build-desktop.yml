@@ -135,11 +135,23 @@ jobs:
         run: |
           npx tauri build --config src-tauri/tauri.macos.conf.json --target "${{ matrix.target }}"
 
+      - name: Build macOS relay binary
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --target "${{ matrix.target }}" --bin agentcrew-relay
+
       - name: Build Windows (.exe)
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           npx tauri build --target "${{ matrix.target }}"
+
+      - name: Build Windows relay binary
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --target "${{ matrix.target }}" --bin agentcrew-relay
 
       - name: Collect macOS artifacts and checksums
         if: matrix.platform == 'macos'
@@ -165,7 +177,15 @@ jobs:
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           ditto -c -k --sequesterRsrc --keepParent "${APP_DIR}" "release-assets/AgentCrew_${VERSION}_${{ matrix.arch }}.app.zip"
 
-          (cd release-assets && shasum -a 256 *.dmg *.app.zip > "SHA256SUMS-${{ matrix.platform }}-${{ matrix.arch }}.txt")
+          RELAY_BIN="src-tauri/target/${{ matrix.target }}/release/agentcrew-relay"
+          if [ ! -f "${RELAY_BIN}" ]; then
+            echo "agentcrew-relay binary not found at ${RELAY_BIN}" >&2
+            exit 1
+          fi
+          cp "${RELAY_BIN}" "release-assets/agentcrew-relay-macos-${{ matrix.arch }}"
+          chmod +x "release-assets/agentcrew-relay-macos-${{ matrix.arch }}"
+
+          (cd release-assets && shasum -a 256 *.dmg *.app.zip "agentcrew-relay-macos-${{ matrix.arch }}" > "SHA256SUMS-${{ matrix.platform }}-${{ matrix.arch }}.txt")
           ls -lh release-assets
 
       - name: Collect Windows artifacts and checksums
@@ -182,6 +202,11 @@ jobs:
           foreach ($file in $installers) {
             Copy-Item -Path $file.FullName -Destination release-assets/
           }
+          $relayBin = "src-tauri/target/${{ matrix.target }}/release/agentcrew-relay.exe"
+          if (-not (Test-Path -Path $relayBin -PathType Leaf)) {
+            throw "agentcrew-relay.exe not found at $relayBin"
+          }
+          Copy-Item -Path $relayBin -Destination "release-assets/agentcrew-relay-windows-${{ matrix.arch }}.exe"
           $checksums = Get-ChildItem -Path release-assets -Filter *.exe -File | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
