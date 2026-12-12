@@ -460,14 +460,13 @@ pub fn recover(store: &Store) -> Result<(), String> {
 }
 
 fn resolve_fallback_model(store: &Store, provider_kind: &str) -> Option<String> {
-    let table = match provider_kind {
-        "codex" => "codex_sessions",
-        "deepseek" => "deepseek_sessions",
-        "gemini" => "gemini_sessions",
-        "claude" => "claude_sessions",
-        "api" => "api_sessions",
-        _ => return None,
-    };
+    let table = crate::providers::driver(provider_kind)
+        .map(|d| d.session_table)
+        .or(match provider_kind {
+            "antigravity" => Some("antigravity_sessions"),
+            "trae" => Some("trae_sessions"),
+            _ => None,
+        })?;
     let sql = format!(
         "SELECT model FROM {table} WHERE model IS NOT NULL AND trim(model) != '' ORDER BY rowid DESC LIMIT 1"
     );

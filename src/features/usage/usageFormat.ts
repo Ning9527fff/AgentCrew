@@ -45,6 +45,26 @@ export const PROVIDER_SERIES = [
     dash: "8 3 2 3",
     marker: "triangle",
   },
+  {
+    provider: "antigravity",
+    label: "Antigravity",
+    colorVar: "var(--provider-antigravity)",
+    costKey: "antigravityCost",
+    turnsKey: "antigravityTurns",
+    tokensKey: "antigravityTokens",
+    dash: "5 2.5",
+    marker: "hexagon",
+  },
+  {
+    provider: "trae",
+    label: "Trae",
+    colorVar: "var(--provider-trae)",
+    costKey: "traeCost",
+    turnsKey: "traeTurns",
+    tokensKey: "traeTokens",
+    dash: "10 3 2 3 2 3",
+    marker: "pentagon",
+  },
 ] as const;
 
 export type SeriesConfig = (typeof PROVIDER_SERIES)[number];
@@ -126,28 +146,43 @@ export function planLabel(planType?: string | null): string {
   return map[planType.toLowerCase()] ?? planType;
 }
 
+const PROVIDER_LABELS: Record<string, string> = {
+  codex: "Codex",
+  deepseek: "DeepSeek",
+  gemini: "Gemini",
+  claude: "Claude Code",
+  antigravity: "Antigravity",
+  trae: "Trae",
+};
+
+const PROVIDER_ACCENTS: Record<string, string> = {
+  codex: "accent-codex",
+  deepseek: "accent-deepseek",
+  gemini: "accent-gemini",
+  claude: "accent-claude",
+  antigravity: "accent-antigravity",
+  trae: "accent-trae",
+};
+
+const PROVIDER_COLORS: Record<string, string> = {
+  codex: "var(--provider-codex)",
+  deepseek: "var(--provider-deepseek)",
+  gemini: "var(--provider-gemini)",
+  claude: "var(--provider-claude)",
+  antigravity: "var(--provider-antigravity)",
+  trae: "var(--provider-trae)",
+};
+
 export function providerLabel(kind: string): string {
-  if (kind === "codex") return "Codex";
-  if (kind === "deepseek") return "DeepSeek";
-  if (kind === "gemini") return "Gemini";
-  if (kind === "claude") return "Claude Code";
-  return kind;
+  return PROVIDER_LABELS[kind] ?? kind;
 }
 
 export function providerAccent(kind: string): string {
-  if (kind === "codex") return "accent-codex";
-  if (kind === "deepseek") return "accent-deepseek";
-  if (kind === "gemini") return "accent-gemini";
-  if (kind === "claude") return "accent-claude";
-  return "";
+  return PROVIDER_ACCENTS[kind] ?? "";
 }
 
 export function providerColor(kind: string): string {
-  if (kind === "codex") return "var(--provider-codex)";
-  if (kind === "deepseek") return "var(--provider-deepseek)";
-  if (kind === "gemini") return "var(--provider-gemini)";
-  if (kind === "claude") return "var(--provider-claude)";
-  return "#64748b";
+  return PROVIDER_COLORS[kind] ?? "#64748b";
 }
 
 export function pointMetricValue(point: DailyUsagePoint, series: SeriesConfig, metric: ChartMetric): number {

@@ -1,5 +1,6 @@
 mod agent_commands;
 mod agents;
+mod antigravity;
 mod api_agent;
 mod attachments;
 mod chat_queue;
@@ -40,10 +41,40 @@ mod skills;
 mod speed;
 mod storage;
 mod task_results;
+pub mod trae;
 mod usage;
 mod wiki;
 
 use tauri::Manager;
+
+/// Handles headless CLI submodes (such as `--trae-mcp-stdio`) before Tauri initializes
+/// single-instance locks or GUI windows. Returns `true` when handled in CLI mode.
+pub fn try_run_cli_from_env() -> bool {
+    if !std::env::args_os().skip(1).any(|a| a == "--trae-mcp-stdio") {
+        return false;
+    }
+    let utf8_args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "命令行参数包含无效的 UTF-8 字符。".to_owned())
+        })
+        .collect::<Result<Vec<String>, String>>();
+    match utf8_args.and_then(trae::parse_trae_mcp_stdio_args) {
+        Ok(None) => false,
+        Ok(Some(target)) => {
+            if let Err(error) = trae::run_trae_mcp_stdio_blocking(target) {
+                eprintln!("AgentCrew Trae MCP 桥接运行失败：{error}");
+                std::process::exit(1);
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("AgentCrew Trae MCP 桥接启动失败：{error}");
+            std::process::exit(1);
+        }
+    }
+}
 
 pub fn run() {
     tauri::Builder::default()
@@ -66,7 +97,9 @@ pub fn run() {
             codex::recover(&store)?;
             deepseek::recover(&store)?;
             gemini::recover(&store)?;
+            antigravity::recover(&store)?;
             claude::recover(&store)?;
+            trae::recover(&store)?;
             api_agent::recover(&store)?;
             collaboration::recover(&store)?;
             delegation::recover(&store)?;
@@ -79,7 +112,9 @@ pub fn run() {
             app.manage(codex::Runtime::default());
             app.manage(deepseek::Runtime::default());
             app.manage(gemini::Runtime::default());
+            app.manage(antigravity::Runtime::default());
             app.manage(claude::Runtime::default());
+            app.manage(trae::Runtime::default());
             app.manage(api_agent::Runtime::default());
             app.manage(deepseek::ExecutionGate::default());
             app.manage(std::sync::Arc::new(pairing::Service::default()));
@@ -285,7 +320,10 @@ pub fn run() {
             relay_client::relay_patch_check,
             relay_client::relay_patch_apply,
             relay_client::relay_patch_reject,
-            relay_client::subagent_evolution_snapshot
+            relay_client::subagent_evolution_snapshot,
+            trae::trae_bridge_status,
+            trae::trae_bridge_install,
+            trae::trae_bridge_uninstall
         ])
         .build(tauri::generate_context!())
         .expect("AgentCrew 启动失败，请检查本地数据目录和桌面运行环境")

@@ -210,8 +210,30 @@ export function useAgents() {
   return useSyncExternalStore(listener => { registryListeners.add(listener); return () => { registryListeners.delete(listener); }; }, () => agents, () => agents);
 }
 export function loadAgents() { return registryRequest ??= refreshAgents().catch(error => { registryRequest = undefined; throw error; }); }
-export const agentName = (id: string) => agents.find(agent => agent.id === id)?.name ?? id;
-export const providerKind = (id: string) => agents.find(agent => agent.id === id)?.provider_kind ?? id;
+const DEFAULT_AGENT_NAMES: Record<string, string> = {
+  codex: "Codex",
+  deepseek: "DeepSeek",
+  gemini: "Gemini",
+  claude: "Claude Code",
+  antigravity: "Antigravity",
+  trae: "Trae",
+};
+
+const DEFAULT_PROVIDER_KINDS: Record<string, string> = {
+  codex: "codex",
+  deepseek: "deepseek",
+  gemini: "gemini",
+  claude: "claude",
+  antigravity: "antigravity",
+  trae: "trae",
+};
+
+export const agentName = (id: string) =>
+  agents.find(agent => agent.id === id)?.name ?? DEFAULT_AGENT_NAMES[id] ?? id;
+export const providerKind = (id: string) =>
+  agents.find(agent => agent.id === id)?.provider_kind ??
+  DEFAULT_PROVIDER_KINDS[id] ??
+  (id.startsWith("api-") ? "api" : id);
 export const mentionName = (id: string) => {
   const agent=agents.find(a=>a.id===id);
   return agent && agents.filter(a=>a.name.toLowerCase()===agent.name.toLowerCase()).length===1 ? agent.name : id;
@@ -465,6 +487,111 @@ export async function retryDevContract(contractId: string): Promise<DevContract>
 
 export const getApiAgentConfig = (agentId: string) =>
   invoke<ApiAgentConfig>("api_agent_config_get", { agentId });
+
+export interface TraeBridgeStatus {
+  surface: string;
+  edition: string | null;
+  installed: boolean;
+  config_path: string | null;
+  backup_path: string | null;
+  endpoint_ready: boolean;
+}
+
+export type TraeBridgeStateKey =
+  | "preview"
+  | "installed"
+  | "cli_preferred"
+  | "ready"
+  | "pending_endpoint";
+
+export type TraeBridgeActionKey =
+  | "install"
+  | "installing"
+  | "uninstall"
+  | "uninstalling";
+
+export const TRAE_BRIDGE_STATUS_MAP: Record<
+  TraeBridgeStateKey,
+  { badge: string; tone: "ready" | "warn" | "muted"; summary: string }
+> = {
+  preview: {
+    badge: "预览模式",
+    tone: "muted",
+    summary: "浏览器预览模式下无法读写本机 Trae MCP 配置，请在桌面版中操作。",
+  },
+  installed: {
+    badge: "已挂载",
+    tone: "ready",
+    summary: "已写入 Trae MCP 配置，可在 Trae 桌面版中通过 agentcrew 工具认领并回传会话任务。",
+  },
+  cli_preferred: {
+    badge: "CLI 直连优先",
+    tone: "ready",
+    summary: "当前已检测到无头 trae-cli 直连；也可按需为 Trae 桌面版挂载本地 MCP 任务桥。",
+  },
+  ready: {
+    badge: "未挂载",
+    tone: "muted",
+    summary: "一键向本机 Trae MCP 配置注入本地回环任务桥（自动备份原配置，保留其他 MCP 服务）。",
+  },
+  pending_endpoint: {
+    badge: "服务启动中",
+    tone: "warn",
+    summary: "本地回环桥接端点尚未就绪，请稍候或重新扫描组件后再试。",
+  },
+};
+
+export const TRAE_BRIDGE_ACTION_LABELS: Record<TraeBridgeActionKey, string> = {
+  install: "挂载 Trae MCP 任务桥",
+  installing: "正在挂载…",
+  uninstall: "卸载桥接",
+  uninstalling: "正在卸载…",
+};
+
+export function resolveTraeBridgeStateKey(
+  status: TraeBridgeStatus,
+  isDesktop = desktop,
+): TraeBridgeStateKey {
+  if (!isDesktop) return "preview";
+  if (status.installed) return "installed";
+  if (!status.endpoint_ready) return "pending_endpoint";
+  if (status.surface === "cli") return "cli_preferred";
+  return "ready";
+}
+
+export function resolveTraeBridgeActionKey(
+  installed: boolean,
+  busy: boolean,
+): TraeBridgeActionKey {
+  if (installed) {
+    return busy ? "uninstalling" : "uninstall";
+  }
+  return busy ? "installing" : "install";
+}
+
+export const emptyTraeBridgeStatus: TraeBridgeStatus = {
+  surface: "none",
+  edition: null,
+  installed: false,
+  config_path: null,
+  backup_path: null,
+  endpoint_ready: false,
+};
+
+export async function getTraeBridgeStatus(): Promise<TraeBridgeStatus> {
+  if (!desktop) return emptyTraeBridgeStatus;
+  return invoke<TraeBridgeStatus>("trae_bridge_status");
+}
+
+export async function installTraeBridge(): Promise<TraeBridgeStatus> {
+  if (!desktop) return emptyTraeBridgeStatus;
+  return invoke<TraeBridgeStatus>("trae_bridge_install");
+}
+
+export async function uninstallTraeBridge(): Promise<TraeBridgeStatus> {
+  if (!desktop) return emptyTraeBridgeStatus;
+  return invoke<TraeBridgeStatus>("trae_bridge_uninstall");
+}
 export const running = (status?: string) => ["starting", "running", "waiting_approval", "cancel_requested", "stopping"].includes(status ?? "");
 export const statusLabels: Record<string, string> = { idle: "就绪", starting: "正在启动", running: "正在处理", waiting_approval: "等待你批准", cancel_requested: "正在取消", stopping: "清理进程中", completed: "本轮完成", cancelled: "已取消", failed: "执行失败", interrupted: "执行已中断" };
 export function clock(value: string | null) { return value ? new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : ""; }

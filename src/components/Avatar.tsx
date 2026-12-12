@@ -4,6 +4,18 @@ import codexIcon from "../assets/agents/codex.svg";
 import deepseekIcon from "../assets/agents/deepseek.svg";
 import geminiIcon from "../assets/agents/gemini.svg";
 import claudeIcon from "../assets/agents/claude.svg";
+import antigravityIcon from "../assets/agents/antigravity.svg";
+import traeIcon from "../assets/agents/trae.svg";
+
+const PROVIDER_ICONS: Record<string, string> = {
+  codex: codexIcon,
+  deepseek: deepseekIcon,
+  gemini: geminiIcon,
+  claude: claudeIcon,
+  antigravity: antigravityIcon,
+  trae: traeIcon,
+};
+
 const GROUP_TONES = ["indigo", "teal", "amber", "rose", "violet", "sky"] as const;
 
 function groupToneFor(name: string): (typeof GROUP_TONES)[number] {
@@ -34,7 +46,7 @@ export default function Avatar({
   useAgents();
   const provider = providerKind(agent);
   const isApi = provider === "api" || agent.startsWith("api-");
-  const icon = provider === "deepseek" ? deepseekIcon : provider === "gemini" ? geminiIcon : provider === "claude" ? claudeIcon : codexIcon;
+  const icon = PROVIDER_ICONS[provider] ?? codexIcon;
   const apiInitial = (agentName(agent).trim().slice(0, 1) || "A").toUpperCase();
   const isNamedGroup = agent === "group" && !!label?.trim();
   const groupTone = isNamedGroup ? ` avatar-group-${groupToneFor(label!)}` : "";

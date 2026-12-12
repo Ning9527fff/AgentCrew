@@ -12,6 +12,15 @@ import {
   type SeriesConfig,
 } from "./usageFormat";
 
+interface SeriesMarkerProps {
+  marker: SeriesConfig["marker"];
+  cx: number;
+  cy: number;
+  size: number;
+  color: string;
+  emphasized: boolean;
+}
+
 function SeriesMarker({
   marker,
   cx,
@@ -19,21 +28,15 @@ function SeriesMarker({
   size,
   color,
   emphasized,
-}: {
-  marker: SeriesConfig["marker"];
-  cx: number;
-  cy: number;
-  size: number;
-  color: string;
-  emphasized: boolean;
-}) {
+}: SeriesMarkerProps) {
   const strokeW = emphasized ? 2.2 : 1.8;
+  const fill = emphasized ? color : "var(--surface)";
   if (marker === "diamond") {
     const r = size + 0.9;
     return (
       <polygon
         points={`${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}`}
-        fill={emphasized ? color : "var(--surface)"}
+        fill={fill}
         stroke={color}
         strokeWidth={strokeW}
       />
@@ -48,7 +51,7 @@ function SeriesMarker({
         width={half * 2}
         height={half * 2}
         rx={1.6}
-        fill={emphasized ? color : "var(--surface)"}
+        fill={fill}
         stroke={color}
         strokeWidth={strokeW}
       />
@@ -59,7 +62,40 @@ function SeriesMarker({
     return (
       <polygon
         points={`${cx},${cy - r} ${cx + r * 0.95},${cy + r * 0.8} ${cx - r * 0.95},${cy + r * 0.8}`}
-        fill={emphasized ? color : "var(--surface)"}
+        fill={fill}
+        stroke={color}
+        strokeWidth={strokeW}
+        strokeLinejoin="round"
+      />
+    );
+  }
+  if (marker === "hexagon") {
+    const r = size + 1.0;
+    const dx = r * 0.866;
+    const dy = r * 0.5;
+    return (
+      <polygon
+        points={`${cx},${cy - r} ${cx + dx},${cy - dy} ${cx + dx},${cy + dy} ${cx},${cy + r} ${cx - dx},${cy + dy} ${cx - dx},${cy - dy}`}
+        fill={fill}
+        stroke={color}
+        strokeWidth={strokeW}
+        strokeLinejoin="round"
+      />
+    );
+  }
+  if (marker === "pentagon") {
+    const r = size + 1.05;
+    const points = [
+      `${cx},${cy - r}`,
+      `${cx + r * 0.951},${cy - r * 0.309}`,
+      `${cx + r * 0.588},${cy + r * 0.809}`,
+      `${cx - r * 0.588},${cy + r * 0.809}`,
+      `${cx - r * 0.951},${cy - r * 0.309}`,
+    ].join(" ");
+    return (
+      <polygon
+        points={points}
+        fill={fill}
         stroke={color}
         strokeWidth={strokeW}
         strokeLinejoin="round"
@@ -71,7 +107,7 @@ function SeriesMarker({
       cx={cx}
       cy={cy}
       r={size}
-      fill={emphasized ? color : "var(--surface)"}
+      fill={fill}
       stroke={color}
       strokeWidth={strokeW}
     />
@@ -92,14 +128,7 @@ export default function UsageTrendChart({
   const [activeDate, setActiveDate] = useState<string | null>(null);
 
   const hasTokenSeries = useMemo(
-    () =>
-      daily.some(
-        (p) =>
-          (p.codexTokens ?? 0) > 0 ||
-          (p.deepseekTokens ?? 0) > 0 ||
-          (p.geminiTokens ?? 0) > 0 ||
-          (p.claudeTokens ?? 0) > 0,
-      ),
+    () => daily.some((p) => PROVIDER_SERIES.some((s) => (p[s.tokensKey] ?? 0) > 0)),
     [daily],
   );
 

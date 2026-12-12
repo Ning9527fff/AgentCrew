@@ -12,5 +12,11 @@
   { "text": "最初那句「@Codex @DeepSeek 你们俩在不？」是历史消息。", "members": ["codex", "deepseek"], "expected": ["codex", "deepseek"] },
   { "text": "引用『@DeepSeek』和“@DeepSeek”、‘@DeepSeek’、\"@DeepSeek\"、'@DeepSeek'。请 @Codex 继续。", "members": ["codex", "deepseek"], "expected": ["codex"] },
   { "text": "引用「外层『@Codex』与“@Codex”」。请 @DeepSeek 核对。", "members": ["codex", "deepseek"], "expected": ["deepseek"] },
-  { "text": "don't repeat old messages; @Codex review", "members": ["codex", "deepseek"], "expected": ["codex"] }
+  { "text": "don't repeat old messages; @Codex review", "members": ["codex", "deepseek"], "expected": ["codex"] },
+  { "text": "这个需求大家一起评估方案。", "members": ["antigravity", "codex", "trae"], "expected": ["antigravity", "codex", "trae"] },
+  { "text": "@antigravity 请检查 ACP 会话恢复", "members": ["antigravity", "codex", "trae"], "expected": ["antigravity"] },
+  { "text": "请@反重力核对上下文切片", "members": ["antigravity", "codex", "trae"], "expected": ["antigravity"] },
+  { "text": "这部分交给 @Trae 跟进", "members": ["antigravity", "codex", "trae"], "expected": ["trae"] },
+  { "text": "@trae 和 @反重力 一起排查 @Antigravity", "members": ["antigravity", "codex", "trae"], "expected": ["trae", "antigravity"] },
+  { "text": "> @反重力 历史引用\n之前「@Trae」提过建议，示例 `@antigravity`，现在请 @Trae 执行。", "members": ["antigravity", "codex", "trae"], "expected": ["trae"] }
 ]

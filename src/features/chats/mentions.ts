@@ -1,8 +1,75 @@
-import { agents } from "./api";
+import { agentName, agents, providerKind } from "./api";
 export interface MentionSegment {
   text: string;
   agentId?: string;
   provider?: string;
+}
+
+const BUILTIN_AGENT_IDS = new Set([
+  "codex",
+  "deepseek",
+  "gemini",
+  "claude",
+  "antigravity",
+  "trae",
+]);
+
+interface MentionTarget {
+  label: string;
+  agentId: string;
+  provider: string;
+}
+
+function mentionTargets(members: string[]): MentionTarget[] {
+  const seenIds = new Set<string>();
+  const resolved: { id: string; name: string; provider: string; known: boolean }[] = [];
+  for (const id of members) {
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    const found = agents.find(a => a.id === id);
+    if (found) {
+      resolved.push({
+        id: found.id,
+        name: found.name,
+        provider: found.provider_kind,
+        known: true,
+      });
+    } else if (BUILTIN_AGENT_IDS.has(id)) {
+      resolved.push({
+        id,
+        name: agentName(id),
+        provider: providerKind(id),
+        known: true,
+      });
+    } else {
+      resolved.push({
+        id,
+        name: id,
+        provider: providerKind(id),
+        known: false,
+      });
+    }
+  }
+
+  const knownMembers = resolved.filter(entry => entry.known);
+  const targets: MentionTarget[] = [];
+  for (const entry of resolved) {
+    targets.push({ label: entry.id, agentId: entry.id, provider: entry.provider });
+    if (!entry.known) continue;
+    const uniqueName =
+      knownMembers.filter(other => other.name.toLowerCase() === entry.name.toLowerCase()).length === 1;
+    if (uniqueName && entry.name.toLowerCase() !== entry.id.toLowerCase()) {
+      targets.push({ label: entry.name, agentId: entry.id, provider: entry.provider });
+    }
+    if (
+      entry.provider === "antigravity" &&
+      knownMembers.filter(other => other.provider === "antigravity" || other.name === "反重力").length === 1 &&
+      !targets.some(t => t.label === "反重力")
+    ) {
+      targets.push({ label: "反重力", agentId: entry.id, provider: entry.provider });
+    }
+  }
+  return targets;
 }
 
 export function activeMention(text: string, cursor: number) {
@@ -14,16 +81,7 @@ export function activeMention(text: string, cursor: number) {
 
 export function mentionSegments(text: string, members: string[]): { segments: MentionSegment[]; matched: string[] } {
   if (!text) return { segments: [], matched: [] };
-  const memberAgents = agents.filter(a => members.includes(a.id));
-  const targets = memberAgents.flatMap(agent => {
-    const unique = memberAgents.filter(other => other.name.toLowerCase() === agent.name.toLowerCase()).length === 1;
-    return (unique ? [agent.id, agent.name] : [agent.id]).map(label => ({
-      label,
-      agentId: agent.id,
-      provider: agent.provider_kind,
-    }));
-  });
-  targets.sort((a, b) => b.label.length - a.label.length);
+  const targets = [...mentionTargets(members)].sort((a, b) => b.label.length - a.label.length);
   if (!targets.length) return { segments: [{ text }], matched: [] };
 
   const segments: MentionSegment[] = [];
@@ -92,6 +150,7 @@ export function insertMention(text: string, start: number, end: number, name: st
 }
 
 export function messageRecipients(text: string, members: string[]) {
+  const targets = mentionTargets(members);
   const named: string[] = [];
   let fence: { marker: string; length: number } | null = null;
   let inline: number | null = null;
@@ -122,11 +181,14 @@ export function messageRecipients(text: string, members: string[]) {
         continue;
       }
       if (inline !== null || line[cursor] !== "@" || /[a-z0-9_@\\]/i.test(line[cursor - 1] ?? "")) continue;
-      for (const agent of agents.filter(a => members.includes(a.id))) {
-        const uniqueName = agents.filter(a => members.includes(a.id) && a.name.toLowerCase() === agent.name.toLowerCase()).length === 1;
-        for (const label of uniqueName ? [agent.id, agent.name] : [agent.id]) {
-          const prefix = `@${label}`;
-          if (line.slice(cursor, cursor + prefix.length).toLowerCase() === prefix.toLowerCase() && !/[a-z0-9_-]/i.test(line[cursor + prefix.length] ?? "") && !named.includes(agent.id)) named.push(agent.id);
+      for (const target of targets) {
+        const prefix = `@${target.label}`;
+        if (
+          line.slice(cursor, cursor + prefix.length).toLowerCase() === prefix.toLowerCase() &&
+          !/[a-z0-9_-]/i.test(line[cursor + prefix.length] ?? "") &&
+          !named.includes(target.agentId)
+        ) {
+          named.push(target.agentId);
         }
       }
     }

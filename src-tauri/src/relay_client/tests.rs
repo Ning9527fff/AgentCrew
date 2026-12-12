@@ -89,7 +89,7 @@ fn migration_038_sets_schema_version_38_and_creates_relay_tables() {
     let version: u32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 38);
+    assert_eq!(version, 39);
 
     for table in [
         "relay_accounts",
@@ -130,7 +130,7 @@ fn migration_038_sets_schema_version_38_and_creates_relay_tables() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(after, 38);
+    assert_eq!(after, 39);
     assert!(std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
         .unwrap()
         .file_name()
@@ -1782,5 +1782,319 @@ async fn alice_bob_carol_end_to_end_room_isolation_river_patch_confluence_and_ev
     assert_eq!(
         remote_node.summary.as_deref(),
         Some("已在支流完成 river v2 升级并生成补丁。")
+    );
+}
+
+#[tokio::test]
+async fn alice_antigravity_and_bob_trae_share_room_roster_and_complete_clean_slice_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let relay_store = RelayStore::open(temp.path().join("relay.sqlite")).unwrap();
+    let harness = MemoryRelayHarness::start(relay_store);
+    let server = "http://127.0.0.1:8787";
+
+    let alice_store = Store::open(temp.path().join("alice.sqlite")).unwrap();
+    let bob_store = Store::open(temp.path().join("bob.sqlite")).unwrap();
+
+    // Simulate auto-discovered active `antigravity` on Alice and `trae` on Bob.
+    alice_store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO agents(
+                id, display_name, provider_kind, runtime_kind,
+                registration_state, availability, enabled, source
+             ) VALUES('antigravity', 'Antigravity', 'antigravity', 'antigravity-acp', 'active', 'ready', 1, 'auto')",
+            [],
+        )
+        .unwrap();
+    bob_store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO agents(
+                id, display_name, provider_kind, runtime_kind,
+                registration_state, availability, enabled, source
+             ) VALUES('trae', 'Trae', 'trae', 'trae-agent', 'active', 'ready', 1, 'auto')",
+            [],
+        )
+        .unwrap();
+
+    // Initialize mainstream (Alice) and tributary (Bob) Git repositories with identical base commit.
+    let alice_repo = temp.path().join("alice_ag_repo");
+    let bob_repo = temp.path().join("bob_trae_repo");
+    for (repo, email, name) in [
+        (&alice_repo, "alice@example.com", "Alice"),
+        (&bob_repo, "bob@example.com", "Bob"),
+    ] {
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        run_relay_git(repo, None, &["init"]).unwrap();
+        run_relay_git(repo, None, &["config", "user.email", email]).unwrap();
+        run_relay_git(repo, None, &["config", "user.name", name]).unwrap();
+        std::fs::write(
+            repo.join("src/engine.rs"),
+            "pub fn runtime() -> &'static str { \"v1\" }\n",
+        )
+        .unwrap();
+        run_relay_git(repo, None, &["add", "."]).unwrap();
+        run_relay_git(repo, None, &["commit", "-m", "base engine v1"]).unwrap();
+    }
+
+    let alice_proj = alice_store
+        .add_project(alice_repo.to_str().unwrap())
+        .unwrap();
+    let bob_proj = bob_store.add_project(bob_repo.to_str().unwrap()).unwrap();
+    let alice_grp = alice_store
+        .create_group_in(
+            "反重力与Trae共享群",
+            vec!["antigravity".into()],
+            Some(alice_proj.id),
+            &temp.path().join("alice_groups"),
+        )
+        .unwrap();
+    let bob_grp = bob_store
+        .create_group_in(
+            "反重力与Trae支流群",
+            vec!["trae".into()],
+            Some(bob_proj.id),
+            &temp.path().join("bob_groups"),
+        )
+        .unwrap();
+
+    // Seed noisy private chat history in Alice's local group to verify clean-slice isolation.
+    alice_store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO codex_messages(conversation_id, item_id, role, text, agent)
+             VALUES(?1, 'local-noise-1', 'assistant', 'LOCAL_SECRET_TRANSCRIPT_DO_NOT_LEAK', 'antigravity')",
+            [&alice_grp.id],
+        )
+        .unwrap();
+
+    register_with(
+        &alice_store,
+        &harness.transport,
+        server,
+        "alice",
+        "Alice",
+        "pass-alice-123",
+    )
+    .await
+    .unwrap();
+    register_with(
+        &bob_store,
+        &harness.transport,
+        server,
+        "bob",
+        "Bob",
+        "pass-bob-12345",
+    )
+    .await
+    .unwrap();
+
+    // 1. Alice creates the room exposing `@alice/antigravity`; Bob joins exposing `@bob/trae`.
+    let created = room_create_with(
+        &alice_store,
+        &harness.transport,
+        server,
+        "Antigravity x Trae Room",
+        "collaboration",
+        Some(&alice_grp.id),
+        vec![ExposedAgentSpec {
+            agent_id: "antigravity".into(),
+            display_name: String::new(),
+            provider_kind: String::new(),
+            model_hint: Some("gemini-2.5-pro".into()),
+            capabilities: vec![
+                CAP_DISCUSS.into(),
+                CAP_READ_CODE.into(),
+                CAP_REVIEW.into(),
+            ],
+            availability: "online".into(),
+        }],
+        Some(&temp.path().join("alice_groups")),
+    )
+    .await
+    .unwrap();
+    room_join_with(
+        &bob_store,
+        &harness.transport,
+        server,
+        &created.invite_code,
+        Some(&bob_grp.id),
+        vec![ExposedAgentSpec {
+            agent_id: "trae".into(),
+            display_name: String::new(),
+            provider_kind: String::new(),
+            model_hint: Some("claude-sonnet-4-20250514".into()),
+            capabilities: vec![
+                CAP_DISCUSS.into(),
+                CAP_READ_CODE.into(),
+                CAP_WRITE_CODE.into(),
+            ],
+            availability: "online".into(),
+        }],
+        Some(&temp.path().join("bob_groups")),
+    )
+    .await
+    .unwrap();
+
+    // 2. Both sides see `@alice/antigravity` and `@bob/trae` in the shared room roster.
+    for (store, group_id) in [(&alice_store, &alice_grp.id), (&bob_store, &bob_grp.id)] {
+        let status = group_status_with(store, &harness.transport, group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.peers.len(), 2);
+        let ag_peer = status
+            .peers
+            .iter()
+            .find(|p| p.address == "@alice/antigravity")
+            .unwrap();
+        assert_eq!(ag_peer.provider_kind, "antigravity");
+        assert_eq!(ag_peer.agent_display_name, "Antigravity");
+        let trae_peer = status
+            .peers
+            .iter()
+            .find(|p| p.address == "@bob/trae")
+            .unwrap();
+        assert_eq!(trae_peer.provider_kind, "trae");
+        assert_eq!(trae_peer.agent_display_name, "Trae");
+    }
+
+    // 3. Alice dispatches a clean-sliced `write` task from `antigravity` to `@bob/trae`.
+    let write_env = dispatch_remote_envelope_with(
+        &alice_store,
+        &harness.transport,
+        RemoteDispatchInput {
+            group_id: alice_grp.id.clone(),
+            to_handle: "bob".into(),
+            to_agent: "trae".into(),
+            kind: "task".into(),
+            mode: "write".into(),
+            title: "为 engine.rs 增加无感知接入版本标记".into(),
+            instruction: "请将 src/engine.rs 的返回值升级为 v2-seamless。".into(),
+            from_agent: Some("antigravity".into()),
+            reply_to_envelope_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let slice_dump = serde_json::to_string(&write_env.context_slice).unwrap();
+    assert!(!slice_dump.contains("LOCAL_SECRET_TRANSCRIPT_DO_NOT_LEAK"));
+
+    let bob_claimed = claim_and_validate_envelopes_with(&bob_store, &harness.transport, &bob_grp.id)
+        .await
+        .unwrap();
+    assert_eq!(bob_claimed.len(), 1);
+    assert_eq!(bob_claimed[0].to_agent, "trae");
+    assert_eq!(bob_claimed[0].from_agent.as_deref(), Some("antigravity"));
+
+    let bob_repo_str = bob_repo.to_str().unwrap();
+    let before_tree = capture_workspace_tree(bob_repo_str).unwrap();
+    std::fs::write(
+        bob_repo.join("src/engine.rs"),
+        "pub fn runtime() -> &'static str { \"v2-seamless\" }\n",
+    )
+    .unwrap();
+    let after_tree = capture_workspace_tree(bob_repo_str).unwrap();
+    let patch_payload = capture_tributary_patch(bob_repo_str, &before_tree, &after_tree)
+        .unwrap()
+        .unwrap();
+
+    complete_claimed_envelope_with(
+        &bob_store,
+        &harness.transport,
+        &bob_grp.id,
+        &bob_claimed[0],
+        "completed",
+        "Trae 已完成 engine v2-seamless 修改并回传补丁。",
+        Some(patch_payload),
+    )
+    .await
+    .unwrap();
+
+    // Alice pulls receipt + patch, verifies clean check & merge, and checks evolution snapshot.
+    let alice_envelopes = envelope_list_with(&alice_store, &harness.transport, &alice_grp.id)
+        .await
+        .unwrap();
+    let updated_write = alice_envelopes
+        .iter()
+        .find(|e| e.id == write_env.id)
+        .unwrap();
+    assert_eq!(updated_write.status, "completed");
+    assert_eq!(
+        updated_write.result_summary.as_deref(),
+        Some("Trae 已完成 engine v2-seamless 修改并回传补丁。")
+    );
+
+    let patches = list_patch_streams(&alice_store, &alice_grp.id).unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(check_patch_stream(&alice_store, &patches[0].id).unwrap().status, "clean");
+    assert_eq!(apply_patch_stream(&alice_store, &patches[0].id).unwrap().status, "merged");
+    assert_eq!(
+        std::fs::read_to_string(alice_repo.join("src/engine.rs")).unwrap(),
+        "pub fn runtime() -> &'static str { \"v2-seamless\" }\n"
+    );
+
+    let snap = build_evolution_snapshot(&alice_store, &alice_grp.id).unwrap();
+    let trae_node = snap
+        .nodes
+        .iter()
+        .find(|n| n.id == format!("remote-env-{}", write_env.id))
+        .unwrap();
+    assert_eq!(trae_node.agent_label, "@bob/trae");
+    assert_eq!(trae_node.status, "completed");
+    assert_eq!(trae_node.patch_status.as_deref(), Some("merged"));
+
+    // 4. Bob dispatches a `read_only` review task from `trae` back to `@alice/antigravity` and closes receipt loop.
+    let review_env = dispatch_remote_envelope_with(
+        &bob_store,
+        &harness.transport,
+        RemoteDispatchInput {
+            group_id: bob_grp.id.clone(),
+            to_handle: "alice".into(),
+            to_agent: "antigravity".into(),
+            kind: "task".into(),
+            mode: "read_only".into(),
+            title: "复核 engine v2-seamless 合入状态".into(),
+            instruction: "请只读确认主干 src/engine.rs 的对外签名稳定。".into(),
+            from_agent: Some("trae".into()),
+            reply_to_envelope_id: Some(write_env.id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let alice_claimed =
+        claim_and_validate_envelopes_with(&alice_store, &harness.transport, &alice_grp.id)
+            .await
+            .unwrap();
+    assert_eq!(alice_claimed.len(), 1);
+    assert_eq!(alice_claimed[0].to_agent, "antigravity");
+
+    complete_claimed_envelope_with(
+        &alice_store,
+        &harness.transport,
+        &alice_grp.id,
+        &alice_claimed[0],
+        "completed",
+        "Antigravity 复核通过：对外签名保持一致。",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let bob_envelopes = envelope_list_with(&bob_store, &harness.transport, &bob_grp.id)
+        .await
+        .unwrap();
+    let updated_review = bob_envelopes
+        .iter()
+        .find(|e| e.id == review_env.id)
+        .unwrap();
+    assert_eq!(updated_review.status, "completed");
+    assert_eq!(
+        updated_review.result_summary.as_deref(),
+        Some("Antigravity 复核通过：对外签名保持一致。")
     );
 }

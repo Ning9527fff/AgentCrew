@@ -60,16 +60,7 @@ fn ensure_default_project_session(store: &Store, project_id: &str) -> Result<Str
 }
 
 pub(crate) fn session_busy(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool, String> {
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
-         OR EXISTS(SELECT 1 FROM claude_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
-         OR EXISTS(SELECT 1 FROM api_sessions WHERE conversation_id IN (SELECT runtime_conversation_id FROM agent_sessions WHERE conversation_id=?1) AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
-         OR EXISTS(SELECT 1 FROM codex_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))
-         OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE conversation_id=?1 AND status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",
-        [id],
-        |r| r.get(0),
-    )
-    .map_err(|e| e.to_string())
+    crate::providers::has_active_session_for_conversation(tx, id)
 }
 
 impl Store {
@@ -86,6 +77,8 @@ impl Store {
                         (SELECT status FROM deepseek_sessions WHERE conversation_id=s.conversation_id AND status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
                         (SELECT g.status FROM gemini_sessions g JOIN agent_sessions a ON a.runtime_conversation_id=g.conversation_id WHERE a.conversation_id=s.conversation_id AND g.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
                         (SELECT c.status FROM claude_sessions c JOIN agent_sessions a ON a.runtime_conversation_id=c.conversation_id WHERE a.conversation_id=s.conversation_id AND c.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
+                        (SELECT ag.status FROM antigravity_sessions ag WHERE (ag.conversation_id=s.conversation_id OR EXISTS(SELECT 1 FROM agent_sessions a WHERE a.runtime_conversation_id=ag.conversation_id AND a.conversation_id=s.conversation_id)) AND ag.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
+                        (SELECT tr.status FROM trae_sessions tr WHERE (tr.conversation_id=s.conversation_id OR EXISTS(SELECT 1 FROM agent_sessions a WHERE a.runtime_conversation_id=tr.conversation_id AND a.conversation_id=s.conversation_id)) AND tr.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1),
                         (SELECT p.status FROM api_sessions p JOIN agent_sessions a ON a.runtime_conversation_id=p.conversation_id WHERE a.conversation_id=s.conversation_id AND p.status IN ('starting','running','waiting_approval','cancel_requested','stopping') LIMIT 1)
                     ),
                     COALESCE((SELECT MAX(sequence) FROM codex_messages WHERE conversation_id=s.conversation_id), 0) AS last_seq,
@@ -231,13 +224,9 @@ impl Store {
             return Err("请先完成或停止本会话的任务，再删除。".into());
         }
         crate::agents::clear_bindings(&tx, id)?;
+        crate::providers::delete_sessions_for_conversation(&tx, id)?;
         for table in [
             "codex_messages",
-            "codex_sessions",
-            "deepseek_sessions",
-            "gemini_sessions",
-            "claude_sessions",
-            "api_sessions",
             "reasoning_preferences",
             "speed_preferences",
         ] {

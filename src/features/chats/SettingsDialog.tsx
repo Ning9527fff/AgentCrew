@@ -7,13 +7,21 @@ import type { AppInfo } from "../projects/api";
 import UsageDashboard from "../usage/UsageDashboard";
 import type { UsageDashboardData } from "../usage/api";
 import {
+  TRAE_BRIDGE_ACTION_LABELS,
+  TRAE_BRIDGE_STATUS_MAP,
   desktop,
+  emptyTraeBridgeStatus,
   getAutoCompactContext,
   getNotificationSettings,
+  getTraeBridgeStatus,
+  installTraeBridge,
   refreshAgents,
+  resolveTraeBridgeActionKey,
+  resolveTraeBridgeStateKey,
   setAutoCompactContext,
   setNotificationSettings,
   testNotification,
+  uninstallTraeBridge,
   type Agent,
   type DiscoveryItem,
   type Model,
@@ -21,6 +29,7 @@ import {
   type NotificationSettings,
   type Probe,
   type ProviderCapabilities,
+  type TraeBridgeStatus,
 } from "./api";
 import {
   findDirectModelDefault,
@@ -106,6 +115,52 @@ function memberStatus(agent: Agent, discovery?: DiscoveryItem, isProbing?: boole
   return { label: "未连接", tone: "muted" };
 }
 
+interface TraeBridgeCardProps {
+  status: TraeBridgeStatus;
+  busy: boolean;
+  onToggle: () => void;
+}
+
+function TraeBridgeCard({ status, busy, onToggle }: TraeBridgeCardProps) {
+  const stateKey = resolveTraeBridgeStateKey(status);
+  const meta = TRAE_BRIDGE_STATUS_MAP[stateKey];
+  const actionKey = resolveTraeBridgeActionKey(status.installed, busy);
+  const actionLabel = TRAE_BRIDGE_ACTION_LABELS[actionKey];
+  const editionLabel = status.edition ?? "Trae";
+  const canAct = desktop && !busy && (status.installed || status.endpoint_ready);
+
+  return (
+    <div className="provider-card trae-bridge-card" role="region" aria-label="Trae MCP 任务桥设置">
+      <div className="provider-card-main">
+        <Avatar agent="trae" />
+        <div className="provider-card-body">
+          <div className="provider-card-title">
+            <strong>{editionLabel} 桌面版 MCP 任务桥</strong>
+            <span className={`provider-status-badge tone-${meta.tone}`}>{meta.badge}</span>
+          </div>
+          <p className="provider-card-meta">{meta.summary}</p>
+          {status.config_path && (
+            <p className="trae-bridge-path" title={status.config_path}>
+              配置文件：{status.config_path}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="provider-card-actions">
+        <button
+          type="button"
+          className={status.installed ? "outline-button danger-subtle" : "outline-button"}
+          aria-label={actionLabel}
+          disabled={!canAct}
+          onClick={onToggle}
+        >
+          {actionLabel}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function SettingsDialog({
   initialTab = "agents",
   agents,
@@ -145,6 +200,21 @@ export default function SettingsDialog({
   });
   const [savingNotify, setSavingNotify] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
+  const [traeBridge, setTraeBridge] = useState<TraeBridgeStatus>(emptyTraeBridgeStatus);
+  const [updatingTraeBridge, setUpdatingTraeBridge] = useState(false);
+
+  useEffect(() => {
+    if (!desktop) return;
+    let active = true;
+    void getTraeBridgeStatus()
+      .then(status => {
+        if (active) setTraeBridge(status);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [agents.length, discoveryResults.length, discovering]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -222,6 +292,28 @@ export default function SettingsDialog({
   const discoveryByProvider = new Map(discoveryResults.map(item => [item.provider_kind, item]));
   const registeredProviders = new Set(activeMembers.map(a => a.provider_kind));
   const unregisteredDiscoveries = discoveryResults.filter(item => !registeredProviders.has(item.provider_kind));
+  const hasTraeDetected =
+    activeMembers.some(member => member.provider_kind === "trae") ||
+    discoveryResults.some(
+      item => item.provider_kind === "trae" && item.status !== "unavailable",
+    );
+  const showTraeBridgeCard =
+    traeBridge.surface === "desktop_ide" || traeBridge.installed || hasTraeDetected;
+
+  async function handleToggleTraeBridge() {
+    if (!desktop || updatingTraeBridge) return;
+    setUpdatingTraeBridge(true);
+    try {
+      const nextStatus = traeBridge.installed
+        ? await uninstallTraeBridge()
+        : await installTraeBridge();
+      setTraeBridge(nextStatus);
+    } catch (cause) {
+      onError(String(cause));
+    } finally {
+      setUpdatingTraeBridge(false);
+    }
+  }
 
   const hasUsageWarning =
     usageData.agents.some(a => a.quotaExhaustedRecent) ||
@@ -842,6 +934,19 @@ export default function SettingsDialog({
                   </div>
                 )}
               </div>
+
+              {showTraeBridgeCard && (
+                <>
+                  <div className="field-caption settings-section-head">
+                    <span>Trae 本地任务桥接</span>
+                  </div>
+                  <TraeBridgeCard
+                    status={traeBridge}
+                    busy={updatingTraeBridge}
+                    onToggle={() => void handleToggleTraeBridge()}
+                  />
+                </>
+              )}
 
               {unregisteredDiscoveries.length > 0 && (
                 <>

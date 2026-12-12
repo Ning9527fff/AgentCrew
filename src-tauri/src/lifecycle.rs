@@ -115,7 +115,9 @@ pub fn shutdown(app: &tauri::AppHandle) {
     app.state::<crate::codex::Runtime>().shutdown();
     app.state::<crate::deepseek::Runtime>().shutdown();
     app.state::<crate::gemini::Runtime>().shutdown();
+    app.state::<crate::antigravity::Runtime>().shutdown();
     app.state::<crate::claude::Runtime>().shutdown();
+    app.state::<crate::trae::Runtime>().shutdown();
     app.state::<crate::api_agent::Runtime>().shutdown();
     let _ = crate::collaboration::recover(&app.state::<Store>());
 }

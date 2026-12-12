@@ -1,4 +1,4 @@
-use crate::{api_agent, claude, codex, deepseek, gemini, storage::Store};
+use crate::{antigravity, api_agent, claude, codex, deepseek, gemini, storage::Store, trae};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::Manager;
@@ -431,6 +431,98 @@ impl ProviderAdapter for GeminiAdapter {
     }
 }
 
+struct AntigravityAdapter;
+
+impl ProviderAdapter for AntigravityAdapter {
+    fn driver(&self) -> ProviderDriver {
+        ProviderDriver {
+            provider_kind: "antigravity",
+            display_name: "Antigravity",
+            runtime_kind: "antigravity-acp",
+            runtime_label: "Antigravity ACP",
+            session_table: "antigravity_sessions",
+            auth_hint: "请先在本机打开 Antigravity 完成原厂登录，认证与额度以真实执行为准。",
+        }
+    }
+
+    fn probe(&self, app: &tauri::AppHandle, store: &Store) -> Result<Value, String> {
+        app.state::<antigravity::Runtime>().probe(store)
+    }
+
+    fn capabilities(&self, probe: &Value) -> Value {
+        let raw = &probe["capabilities"];
+        ProviderCapabilities {
+            resume: raw["resume"].as_bool().unwrap_or(true),
+            cancel: raw["cancel"].as_bool().unwrap_or(true),
+            approval: raw["approval"].as_bool().unwrap_or(true),
+            tools: raw["tools"].as_bool().unwrap_or(true),
+            streaming: raw["streaming"].as_bool().unwrap_or(true),
+            acp: true,
+            steer: false,
+        }
+        .to_value()
+    }
+
+    fn session(
+        &self,
+        _app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Value, String> {
+        antigravity::session(store, runtime_conversation)
+    }
+
+    fn send_with_context(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+        model: &str,
+        text: &str,
+        role: &str,
+        extra_context: Option<&str>,
+    ) -> Result<Value, String> {
+        app.state::<antigravity::Runtime>()
+            .send_recorded_with_context(store, runtime_conversation, model, text, role, extra_context)
+    }
+
+    fn cancel(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Value, String> {
+        app.state::<antigravity::Runtime>()
+            .cancel(store, runtime_conversation)
+    }
+
+    fn supports_approval(&self) -> bool {
+        true
+    }
+
+    fn approvals(
+        &self,
+        app: &tauri::AppHandle,
+        _store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Vec<Value>, String> {
+        app.state::<antigravity::Runtime>()
+            .approvals(runtime_conversation)
+    }
+
+    fn approve(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+        id: &str,
+        allow: bool,
+    ) -> Result<Value, String> {
+        app.state::<antigravity::Runtime>()
+            .approve(store, runtime_conversation, id, allow)
+    }
+}
+
 struct ClaudeAdapter;
 
 impl ProviderAdapter for ClaudeAdapter {
@@ -479,6 +571,72 @@ impl ProviderAdapter for ClaudeAdapter {
         runtime_conversation: &str,
     ) -> Result<Value, String> {
         app.state::<claude::Runtime>()
+            .cancel(store, runtime_conversation)
+    }
+}
+
+struct TraeAdapter;
+
+impl ProviderAdapter for TraeAdapter {
+    fn driver(&self) -> ProviderDriver {
+        ProviderDriver {
+            provider_kind: "trae",
+            display_name: "Trae",
+            runtime_kind: "trae-agent",
+            runtime_label: "Trae Agent",
+            session_table: "trae_sessions",
+            auth_hint: "请在本机配置 trae-cli（~/.trae/trae_config.yaml）或通过 Trae 桌面版 MCP 任务桥接协同。",
+        }
+    }
+
+    fn probe(&self, app: &tauri::AppHandle, store: &Store) -> Result<Value, String> {
+        app.state::<trae::Runtime>().probe(store)
+    }
+
+    fn capabilities(&self, probe: &Value) -> Value {
+        let raw = &probe["capabilities"];
+        ProviderCapabilities {
+            resume: raw["resume"].as_bool().unwrap_or(false),
+            cancel: raw["cancel"].as_bool().unwrap_or(true),
+            approval: false,
+            tools: raw["tools"].as_bool().unwrap_or(true),
+            streaming: raw["streaming"].as_bool().unwrap_or(true),
+            acp: false,
+            steer: false,
+        }
+        .to_value()
+    }
+
+    fn session(
+        &self,
+        _app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Value, String> {
+        trae::session(store, runtime_conversation)
+    }
+
+    fn send_with_context(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+        model: &str,
+        text: &str,
+        role: &str,
+        extra_context: Option<&str>,
+    ) -> Result<Value, String> {
+        app.state::<trae::Runtime>()
+            .send_recorded_with_context(store, runtime_conversation, model, text, role, extra_context)
+    }
+
+    fn cancel(
+        &self,
+        app: &tauri::AppHandle,
+        store: &Store,
+        runtime_conversation: &str,
+    ) -> Result<Value, String> {
+        app.state::<trae::Runtime>()
             .cancel(store, runtime_conversation)
     }
 }
@@ -571,6 +729,8 @@ static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
 static DEEPSEEK_ADAPTER: DeepSeekAdapter = DeepSeekAdapter;
 static GEMINI_ADAPTER: GeminiAdapter = GeminiAdapter;
 static CLAUDE_ADAPTER: ClaudeAdapter = ClaudeAdapter;
+static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
+static TRAE_ADAPTER: TraeAdapter = TraeAdapter;
 static API_ADAPTER: ApiAdapter = ApiAdapter;
 
 pub static BUILT_IN_DRIVERS: &[&'static dyn ProviderAdapter] = &[
@@ -578,6 +738,8 @@ pub static BUILT_IN_DRIVERS: &[&'static dyn ProviderAdapter] = &[
     &DEEPSEEK_ADAPTER,
     &GEMINI_ADAPTER,
     &CLAUDE_ADAPTER,
+    &ANTIGRAVITY_ADAPTER,
+    &TRAE_ADAPTER,
     &API_ADAPTER,
 ];
 

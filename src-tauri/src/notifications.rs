@@ -153,6 +153,8 @@ fn agent_display_name(store: &Store, agent_id: &str) -> String {
         "deepseek" => "DeepSeek".to_owned(),
         "gemini" => "Gemini".to_owned(),
         "claude" => "Claude".to_owned(),
+        "antigravity" => "Antigravity".to_owned(),
+        "trae" => "Trae".to_owned(),
         other => other.to_owned(),
     }
 }

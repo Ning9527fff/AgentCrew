@@ -15,7 +15,10 @@ pub fn now_unix() -> i64 {
 /// Providers whose reported `input_tokens` excludes `cached_tokens`
 /// (so total prompt input = `input_tokens + cached_tokens`).
 pub fn cached_is_separate(provider_kind: &str) -> bool {
-    matches!(provider_kind, "gemini" | "claude" | "deepseek")
+    matches!(
+        provider_kind,
+        "gemini" | "antigravity" | "claude" | "deepseek" | "trae"
+    )
 }
 
 pub fn effective_input_tokens(provider_kind: &str, input_tokens: i64, cached_tokens: i64) -> i64 {
@@ -52,6 +55,19 @@ pub fn estimate_cost_usd(
                 (1.25, 0.3125, 10.0)
             }
         }
+        "antigravity" => {
+            if lower.contains("haiku") {
+                (0.80, 0.08, 4.0)
+            } else if lower.contains("opus") {
+                (15.0, 1.50, 75.0)
+            } else if lower.contains("claude") || lower.contains("sonnet") {
+                (3.0, 0.30, 15.0)
+            } else if lower.contains("flash") {
+                (0.15, 0.0375, 0.60)
+            } else {
+                (1.25, 0.3125, 10.0)
+            }
+        }
         "claude" => {
             if lower.contains("haiku") {
                 (0.80, 0.08, 4.0)
@@ -59,6 +75,21 @@ pub fn estimate_cost_usd(
                 (15.0, 1.50, 75.0)
             } else {
                 (3.0, 0.30, 15.0)
+            }
+        }
+        "trae" => {
+            if lower.contains("doubao") {
+                (0.11, 0.03, 0.30)
+            } else if lower.contains("deepseek") {
+                (0.27, 0.07, 1.10)
+            } else if lower.contains("haiku") {
+                (0.80, 0.08, 4.0)
+            } else if lower.contains("opus") {
+                (15.0, 1.50, 75.0)
+            } else if lower.contains("claude") || lower.contains("sonnet") {
+                (3.0, 0.30, 15.0)
+            } else {
+                (0.50, 0.10, 2.00)
             }
         }
         _ => (1.0, 0.25, 4.0),
@@ -308,9 +339,9 @@ pub fn dashboard(store: &Store, codex_rt: &codex::Runtime, days: u32) -> Result<
     let is_hourly = range_days == 1;
     let granularity = if is_hourly { "hour" } else { "day" };
     let chart_days = range_days.min(30);
-    let mut daily_map: BTreeMap<String, [f64; 4]> = BTreeMap::new();
-    let mut daily_turns_map: BTreeMap<String, [i64; 4]> = BTreeMap::new();
-    let mut daily_tokens_map: BTreeMap<String, [i64; 4]> = BTreeMap::new();
+    let mut daily_map: BTreeMap<String, [f64; 6]> = BTreeMap::new();
+    let mut daily_turns_map: BTreeMap<String, [i64; 6]> = BTreeMap::new();
+    let mut daily_tokens_map: BTreeMap<String, [i64; 6]> = BTreeMap::new();
 
     if is_hourly {
         let current_hour: i64 = connection
@@ -323,9 +354,9 @@ pub fn dashboard(store: &Store, codex_rt: &codex::Runtime, days: u32) -> Result<
         let max_hour = current_hour.clamp(0, 23);
         for h in 0..=max_hour {
             let label = format!("{h:02}:00");
-            daily_map.insert(label.clone(), [0.0; 4]);
-            daily_turns_map.insert(label.clone(), [0; 4]);
-            daily_tokens_map.insert(label, [0; 4]);
+            daily_map.insert(label.clone(), [0.0; 6]);
+            daily_turns_map.insert(label.clone(), [0; 6]);
+            daily_tokens_map.insert(label, [0; 6]);
         }
     } else {
         for offset in (0..chart_days).rev() {
@@ -337,9 +368,9 @@ pub fn dashboard(store: &Store, codex_rt: &codex::Runtime, days: u32) -> Result<
                     |r| r.get(0),
                 )
                 .unwrap_or_else(|_| String::from("--"));
-            daily_map.entry(date_label.clone()).or_insert([0.0; 4]);
-            daily_turns_map.entry(date_label.clone()).or_insert([0; 4]);
-            daily_tokens_map.entry(date_label).or_insert([0; 4]);
+            daily_map.entry(date_label.clone()).or_insert([0.0; 6]);
+            daily_turns_map.entry(date_label.clone()).or_insert([0; 6]);
+            daily_tokens_map.entry(date_label).or_insert([0; 6]);
         }
     }
 
@@ -388,6 +419,8 @@ pub fn dashboard(store: &Store, codex_rt: &codex::Runtime, days: u32) -> Result<
             "deepseek" => 1,
             "gemini" => 2,
             "claude" => 3,
+            "antigravity" => 4,
+            "trae" => 5,
             _ => continue,
         };
         let cost = estimate_cost_usd(&provider, &model, inp, out, cached);
@@ -406,22 +439,28 @@ pub fn dashboard(store: &Store, codex_rt: &codex::Runtime, days: u32) -> Result<
     let daily: Vec<Value> = daily_map
         .into_iter()
         .map(|(date, costs)| {
-            let turns = daily_turns_map.get(&date).copied().unwrap_or([0; 4]);
-            let tokens = daily_tokens_map.get(&date).copied().unwrap_or([0; 4]);
+            let turns = daily_turns_map.get(&date).copied().unwrap_or([0; 6]);
+            let tokens = daily_tokens_map.get(&date).copied().unwrap_or([0; 6]);
             json!({
                 "date": date,
                 "codexCost": costs[0],
                 "deepseekCost": costs[1],
                 "geminiCost": costs[2],
                 "claudeCost": costs[3],
+                "antigravityCost": costs[4],
+                "traeCost": costs[5],
                 "codexTurns": turns[0],
                 "deepseekTurns": turns[1],
                 "geminiTurns": turns[2],
                 "claudeTurns": turns[3],
+                "antigravityTurns": turns[4],
+                "traeTurns": turns[5],
                 "codexTokens": tokens[0],
                 "deepseekTokens": tokens[1],
                 "geminiTokens": tokens[2],
                 "claudeTokens": tokens[3],
+                "antigravityTokens": tokens[4],
+                "traeTokens": tokens[5],
             })
         })
         .collect();
@@ -623,9 +662,35 @@ pub fn estimate_context_window(provider_kind: &str, model: &str) -> i64 {
             }
         }
         "gemini" => 1_048_576,
+        "antigravity" => {
+            if (lower.contains("claude")
+                || lower.contains("sonnet")
+                || lower.contains("opus")
+                || lower.contains("haiku"))
+                && !lower.contains("1m")
+            {
+                200_000
+            } else {
+                1_048_576
+            }
+        }
         "deepseek" => {
             if lower.contains("64k") {
                 65_536
+            } else {
+                128_000
+            }
+        }
+        "trae" => {
+            if lower.contains("1m") || lower.contains("gemini") {
+                1_000_000
+            } else if lower.contains("claude")
+                || lower.contains("sonnet")
+                || lower.contains("opus")
+                || lower.contains("haiku")
+                || lower.contains("doubao")
+            {
+                200_000
             } else {
                 128_000
             }

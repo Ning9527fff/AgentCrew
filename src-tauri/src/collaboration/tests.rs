@@ -51,10 +51,32 @@ fn enqueue(store: &Store, agent: &str, message: &str) {
 
 #[test]
 fn recipient_selection_broadcasts_by_default_and_respects_explicit_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.sqlite")).unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute_batch(
+            "INSERT OR IGNORE INTO agents(id,display_name,provider_kind,runtime_kind,registration_state,availability,enabled,source)
+             VALUES('gemini','Gemini','gemini','gemini-cli-acp','active','ready',1,'auto'),
+                   ('claude','Claude Code','claude','claude-code-cli','active','ready',1,'auto'),
+                   ('antigravity','Antigravity','antigravity','antigravity-acp','active','ready',1,'auto'),
+                   ('trae','Trae','trae','trae-agent','active','ready',1,'auto');",
+        )
+        .unwrap();
     let cases: Value = serde_json::from_str(include_str!("../../../tests/fixtures/group-routing.json")).unwrap();
-    for case in cases.as_array().unwrap() {
+    for (idx, case) in cases.as_array().unwrap().iter().enumerate() {
         let members: Vec<String> = serde_json::from_value(case["members"].clone()).unwrap();
-        assert_eq!(json!(message_recipients(case["text"].as_str().unwrap(),&members)),case["expected"],"{}",case["text"]);
+        let group = store
+            .create_group_in(
+                &format!("routing-{idx}"),
+                members,
+                None,
+                &dir.path().join("groups"),
+            )
+            .unwrap();
+        let actual = message_recipients_with(&store, &group.id, case["text"].as_str().unwrap()).unwrap();
+        assert_eq!(json!(actual), case["expected"], "{}", case["text"]);
     }
 }
 

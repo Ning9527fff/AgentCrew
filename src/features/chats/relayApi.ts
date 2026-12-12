@@ -338,7 +338,19 @@ export interface SubagentEvolutionSnapshot {
 
 export type AgentCapSelection = Record<string, string[]>;
 
+const TOOL_CAPABLE_PROVIDERS = new Set([
+  "codex",
+  "deepseek",
+  "gemini",
+  "claude",
+  "antigravity",
+  "trae",
+]);
+
 export function defaultCapsForAgent(agent: Pick<Agent, "provider_kind">): string[] {
+  if (TOOL_CAPABLE_PROVIDERS.has(agent.provider_kind)) {
+    return [...RELAY_CAPABILITIES];
+  }
   if (agent.provider_kind === "api") {
     return ["discuss", "review"];
   }

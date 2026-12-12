@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 
 const server = await createServer({ server: { middlewareMode: true }, appType: "custom" });
 after(() => server.close());
-const { activeMention, insertMention, messageRecipients } = await server.ssrLoadModule("/src/features/chats/mentions.ts");
+const { activeMention, insertMention, mentionSegments, messageRecipients } = await server.ssrLoadModule("/src/features/chats/mentions.ts");
 const { formatReplyPreview } = await server.ssrLoadModule("/src/features/chats/replyPreview.ts");
 
 test("broadcasts unaddressed messages and limits explicit mentions using the backend routing cases", async () => {
@@ -51,4 +51,18 @@ test("formatReplyPreview strips markdown links, bold, code blocks, and headings 
     "已写入新文档：第一次使用指南，并回读核对。原始文档没有改动。",
   );
   assert.equal(formatReplyPreview("## 标题\n> 引用 `code`\n```ts\nconst x = 1;\n```"), "标题 引用 code [代码块]");
+});
+
+test("tokenizes @反重力, @Antigravity, and @Trae mention segments with provider metadata", () => {
+  const result = mentionSegments(
+    "请@反重力先梳理方案，再由 @Trae 与 `@antigravity` 跟进 @antigravity",
+    ["codex", "antigravity", "trae"],
+  );
+  assert.deepEqual(result.matched, ["antigravity", "trae"]);
+  const highlighted = result.segments.filter(seg => seg.agentId);
+  assert.deepEqual(highlighted, [
+    { text: "@反重力", agentId: "antigravity", provider: "antigravity" },
+    { text: "@Trae", agentId: "trae", provider: "trae" },
+    { text: "@antigravity", agentId: "antigravity", provider: "antigravity" },
+  ]);
 });

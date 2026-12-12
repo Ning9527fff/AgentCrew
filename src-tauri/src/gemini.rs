@@ -19,10 +19,110 @@ const PROMPT_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const IDLE_SESSION_REAP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PROMPT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STDERR_TAIL_LIMIT: usize = 8192;
-const BACKGROUND_TOOL_NOTICE_PREFIX: &str = "Gemini 本轮已返回，但仍有";
+
+/// Distinguishes the two ACP v1 providers sharing this JSON-RPC stdio engine so
+/// Gemini CLI (`@google/gemini-cli`) and Antigravity (`agy`) keep isolated tables,
+/// process pools, discovery paths, and user-facing diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AcpFlavor {
+    #[default]
+    GeminiCli,
+    Antigravity,
+}
+
+impl AcpFlavor {
+    pub(crate) fn agent_id(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "gemini",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub(crate) fn provider_kind(self) -> &'static str {
+        self.agent_id()
+    }
+
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "Gemini",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
+    pub(crate) fn cli_label(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "Gemini CLI",
+            Self::Antigravity => "Antigravity CLI",
+        }
+    }
+
+    pub(crate) fn acp_label(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "Gemini CLI ACP",
+            Self::Antigravity => "Antigravity ACP",
+        }
+    }
+
+    pub(crate) fn runtime_kind(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "gemini-cli-acp",
+            Self::Antigravity => "antigravity-acp",
+        }
+    }
+
+    pub(crate) fn session_table(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "gemini_sessions",
+            Self::Antigravity => "antigravity_sessions",
+        }
+    }
+
+    pub(crate) fn inspection_subdir(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "runtimes/gemini/inspection",
+            Self::Antigravity => "runtimes/antigravity/inspection",
+        }
+    }
+
+    pub(crate) fn auth_label(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "Gemini CLI 原厂登录（模型额度在真实执行时确认）",
+            Self::Antigravity => "Antigravity (agy) 原厂登录",
+        }
+    }
+
+    pub(crate) fn background_tool_notice_prefix(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "Gemini 本轮已返回，但仍有",
+            Self::Antigravity => "Antigravity 本轮已返回，但仍有",
+        }
+    }
+
+    pub(crate) fn background_tools_notice(self, count: usize) -> String {
+        format!(
+            "{} {count} 条后台命令尚未结束；后台结果会自动更新，如需继续后续步骤请发送「继续」。",
+            self.background_tool_notice_prefix()
+        )
+    }
+
+    pub(crate) fn updated_at_assignment(self) -> &'static str {
+        match self {
+            Self::GeminiCli => "",
+            Self::Antigravity => ",updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        }
+    }
+
+    pub(crate) fn find_installation(self) -> Result<Installation, String> {
+        match self {
+            Self::GeminiCli => Installation::find_gemini_cli(),
+            Self::Antigravity => crate::antigravity::find_installation(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Runtime {
+    flavor: AcpFlavor,
     clients: Arc<Mutex<HashMap<String, Arc<Client>>>>,
     operation: Arc<Mutex<()>>,
     cached_probe: Mutex<Option<Value>>,
@@ -47,12 +147,6 @@ fn tool_status_is_terminal(status: Option<&str>) -> bool {
             | "canceled"
             | "interrupted"
             | "denied"
-    )
-}
-
-fn background_tools_notice(count: usize) -> String {
-    format!(
-        "{BACKGROUND_TOOL_NOTICE_PREFIX} {count} 条后台命令尚未结束；后台结果会自动更新，如需继续后续步骤请发送「继续」。"
     )
 }
 
@@ -115,7 +209,7 @@ fn sanitized_stderr_hint(tail: &str) -> Option<String> {
         })
 }
 
-fn command(program: &Path) -> Command {
+pub(crate) fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
@@ -131,32 +225,27 @@ fn command(program: &Path) -> Command {
     command
 }
 
-enum Launch {
+pub(crate) enum Launch {
     Agy(PathBuf),
     GeminiCli { node: PathBuf, entry: PathBuf },
 }
 
-struct Installation {
-    launch: Launch,
-    executable: PathBuf,
-    version: String,
+pub(crate) struct Installation {
+    pub(crate) launch: Launch,
+    pub(crate) executable: PathBuf,
+    pub(crate) version: String,
 }
 impl Installation {
-    fn find() -> Result<Self, String> {
+    fn find_gemini_cli() -> Result<Self, String> {
         let mut paths = std::env::var_os("PATH")
             .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
             .unwrap_or_default();
         #[cfg(unix)]
         {
             if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-                for extra in [
-                    home.join(".local/bin"),
-                    home.join(".gemini/antigravity/bin"),
-                    home.join("Library/Application Support/Antigravity/bin"),
-                ] {
-                    if extra.is_dir() {
-                        paths.push(extra);
-                    }
+                let extra = home.join(".local/bin");
+                if extra.is_dir() {
+                    paths.push(extra);
                 }
                 let nvm_root = home.join(".nvm/versions/node");
                 if let Ok(entries) = std::fs::read_dir(&nvm_root) {
@@ -185,42 +274,25 @@ impl Installation {
                 }
             }
         }
-        // Prefer Antigravity CLI (`agy acp`) when installed.
-        let agy_name = if cfg!(windows) { "agy.exe" } else { "agy" };
-        for dir in &paths {
-            let candidate = dir.join(agy_name);
-            if !candidate.is_file() {
-                continue;
-            }
-            let executable = candidate.canonicalize().unwrap_or(candidate);
-            let Ok(output) = command(&executable).arg("--version").bounded_output() else {
-                continue;
-            };
-            if !output.status.success() {
-                continue;
-            }
-            let version = String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .trim_start_matches('v')
-                .to_owned();
-            if version.is_empty() {
-                continue;
-            }
-            return Ok(Self {
-                launch: Launch::Agy(executable.clone()),
-                executable,
-                version,
-            });
-        }
+        // Explicit local configuration only, never a path supplied over HTTP.
+        let explicit = std::env::var_os("AI_GENT_GEMINI_PACKAGE").map(PathBuf::from);
+        let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+        Self::find_gemini_cli_in(&paths, explicit.as_deref(), appdata.as_deref())
+    }
+
+    pub(crate) fn find_gemini_cli_in(
+        paths: &[PathBuf],
+        explicit_package: Option<&Path>,
+        appdata: Option<&Path>,
+    ) -> Result<Self, String> {
         let mut roots = Vec::new();
-        // This is explicit local configuration, never a path supplied over HTTP.
-        if let Some(root) = std::env::var_os("AI_GENT_GEMINI_PACKAGE") {
-            roots.push(PathBuf::from(root));
+        if let Some(root) = explicit_package {
+            roots.push(root.to_path_buf());
         }
-        if let Some(roaming) = std::env::var_os("APPDATA") {
-            roots.push(PathBuf::from(roaming).join("npm/node_modules/@google/gemini-cli"));
+        if let Some(roaming) = appdata {
+            roots.push(roaming.join("npm/node_modules/@google/gemini-cli"));
         }
-        for path in &paths {
+        for path in paths {
             roots.push(path.join("node_modules/@google/gemini-cli"));
             roots.push(path.join("../lib/node_modules/@google/gemini-cli"));
             if let Ok(entry) = path.join("gemini").canonicalize() {
@@ -290,11 +362,12 @@ impl Installation {
                 version,
             });
         }
-        Err("runtime_not_found：未发现 Antigravity CLI (agy) 或 Gemini CLI。".into())
+        Err("runtime_not_found：未发现 Gemini CLI。".into())
     }
 }
 
 struct Client {
+    flavor: AcpFlavor,
     child: Mutex<Child>,
     input: Mutex<ChildStdin>,
     pending: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
@@ -360,6 +433,7 @@ impl Client {
     }
 
     fn start(
+        flavor: AcpFlavor,
         store: &Store,
         install: &Installation,
         root: &str,
@@ -383,7 +457,7 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| "无法启动 Gemini / Antigravity ACP：请检查本机安装及权限。")?;
+            .map_err(|_| format!("无法启动 {}：请检查本机安装及权限。", flavor.acp_label()))?;
         #[cfg(any(windows, unix))]
         let job = match codex::ProcessJob::attach(&child) {
             Ok(job) => job,
@@ -393,11 +467,22 @@ impl Client {
                 return Err(error);
             }
         };
-        let input = child.stdin.take().ok_or("Gemini stdin 不可用")?;
-        let output = child.stdout.take().ok_or("Gemini stdout 不可用")?;
-        let stderr = child.stderr.take().ok_or("Gemini stderr 不可用")?;
+        let label = flavor.display_name();
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("{label} stdin 不可用。"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("{label} stdout 不可用。"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| format!("{label} stderr 不可用。"))?;
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let client = Arc::new(Self {
+            flavor,
             child: Mutex::new(child),
             input: Mutex::new(input),
             pending: Mutex::new(HashMap::new()),
@@ -451,16 +536,17 @@ impl Client {
                     return;
                 };
                 let result = serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|_| "Gemini ACP 消息格式错误。".to_owned())
+                    .map_err(|_| format!("{} 消息格式错误。", client.flavor.acp_label()))
                     .and_then(|message| client.receive(message));
                 if result.is_err() {
                     break;
                 }
             }
             if let Some(client) = weak.upgrade() {
+                let name = client.flavor.display_name();
                 let reason = match client.stderr_diagnostic() {
-                    Some(hint) => format!("Gemini 连接已断开，未完成执行的结果未知。（诊断：{hint}）"),
-                    None => "Gemini 连接已断开，未完成执行的结果未知。".to_owned(),
+                    Some(hint) => format!("{name} 连接已断开，未完成执行的结果未知。（诊断：{hint}）"),
+                    None => format!("{name} 连接已断开，未完成执行的结果未知。"),
                 };
                 client.disconnect(&reason);
                 let _ = client.stop();
@@ -487,7 +573,10 @@ impl Client {
             }
             _ => {
                 let _ = client.stop();
-                Err("runtime_identity_mismatch：组件不是兼容的 Antigravity / Gemini ACP v1，或版本/身份不一致。未调用模型。".into())
+                Err(format!(
+                    "runtime_identity_mismatch：组件不是兼容的 {} v1，或版本/身份不一致。未调用模型。",
+                    flavor.acp_label()
+                ))
             }
         }
     }
@@ -495,11 +584,11 @@ impl Client {
         let mut input = self.input.lock().map_err(|e| e.to_string())?;
         writeln!(input, "{value}")
             .and_then(|_| input.flush())
-            .map_err(|_| "Gemini ACP 写入失败，执行结果未知。".into())
+            .map_err(|_| format!("{} 写入失败，执行结果未知。", self.flavor.acp_label()))
     }
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Reply {
         if !self.healthy.load(Ordering::SeqCst) {
-            return Err("Gemini ACP 已断开。".into());
+            return Err(format!("{} 已断开。", self.flavor.acp_label()));
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (send, receive) = mpsc::channel();
@@ -507,12 +596,13 @@ impl Client {
             .lock()
             .map_err(|e| e.to_string())?
             .insert(id, send);
+        let label = self.flavor.display_name();
         let result = self
             .write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .and_then(|_| {
                 receive
                     .recv_timeout(timeout)
-                    .map_err(|_| format!("Gemini {method} 未确认；请核对执行状态。"))?
+                    .map_err(|_| format!("{label} {method} 未确认；请核对执行状态。"))?
             });
         self.pending
             .lock()
@@ -535,21 +625,23 @@ impl Client {
                             .unwrap_or("")
                             .to_lowercase();
                         let code = message["error"]["code"].as_i64().unwrap_or(-32000);
+                        let name = self.flavor.display_name();
+                        let cli = self.flavor.cli_label();
                         let description = if detail.contains("quota")
                             || detail.contains("resource_exhausted")
                             || detail.contains("429")
                         {
-                            "quota_exhausted：Gemini 原厂额度不足或限流，请在原厂处理后重试。"
+                            format!("quota_exhausted：{name} 原厂额度不足或限流，请在原厂处理后重试。")
                         } else if detail.contains("auth")
                             || detail.contains("api key")
                             || detail.contains("credential")
                             || detail.contains("login")
                         {
-                            "authentication_failed：Gemini 原厂认证失败，请先在 Gemini CLI 完成登录或凭证配置。"
+                            format!("authentication_failed：{name} 原厂认证失败，请先在 {cli} 完成登录或凭证配置。")
                         } else if matches!(code, -32601 | -32602) {
-                            "runtime_version_unsupported：Gemini CLI 不支持当前 ACP 方法或字段，未自动更换组件或模型。"
+                            format!("runtime_version_unsupported：{cli} 不支持当前 ACP 方法或字段，未自动更换组件或模型。")
                         } else {
-                            "runtime_init_failed：Gemini RPC 返回错误，请核对原厂运行状态。"
+                            format!("runtime_init_failed：{name} RPC 返回错误，请核对原厂运行状态。")
                         };
                         Err(format!("{description}（RPC 代码 {code}；原始诊断未保存）"))
                     } else {
@@ -592,7 +684,8 @@ impl Client {
                 let store = Store {
                     path: self.database.clone(),
                 };
-                set_status(
+                set_status_for(
+                    self.flavor,
                     &store,
                     &self.conversation,
                     &self.turn_id.lock().map_err(|e| e.to_string())?,
@@ -605,7 +698,7 @@ impl Client {
                         &store,
                         &self.conversation,
                         &logical_cid,
-                        "gemini",
+                        self.flavor.agent_id(),
                         &key,
                         false,
                     );
@@ -629,6 +722,9 @@ impl Client {
         };
         let connection = store.connect()?;
         let logical_cid = logical_conversation(&connection, &self.conversation);
+        let agent = self.flavor.agent_id();
+        let table = self.flavor.session_table();
+        let updated_at = self.flavor.updated_at_assignment();
 
         // Accept late tool_call_update notifications for background tools that were still running
         // when `session/prompt` returned `end_turn` (common in `agy acp` background commands).
@@ -642,7 +738,7 @@ impl Client {
                         .get(tool_call_id)
                         .cloned();
                     if let Some(orig_turn) = tracked_turn {
-                        let id = format!("gemini:{orig_turn}:{tool_call_id}");
+                        let id = format!("{agent}:{orig_turn}:{tool_call_id}");
                         let existing: Option<String> = connection
                             .query_row(
                                 "SELECT text FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
@@ -653,10 +749,10 @@ impl Client {
                             .map_err(|e| e.to_string())?;
                         let text = merge_tool_update(existing.as_deref(), update)?;
                         connection.execute(
-                            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=excluded.text",
-                            params![self.conversation, id.as_str(), &text],
+                            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool',?3,?4) ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=excluded.text",
+                            params![self.conversation, id.as_str(), &text, agent],
                         ).map_err(|e| e.to_string())?;
-                        crate::events::emit_delta(&logical_cid, id, "tool", Some("gemini"), "replace", text);
+                        crate::events::emit_delta(&logical_cid, id, "tool", Some(agent), "replace", text);
                         if tool_status_is_terminal(update["status"].as_str()) {
                             let remaining = {
                                 let mut tools = self.running_tools.lock().map_err(|e| e.to_string())?;
@@ -666,15 +762,15 @@ impl Client {
                             let next_error = if remaining == 0 {
                                 None
                             } else {
-                                Some(background_tools_notice(remaining))
+                                Some(self.flavor.background_tools_notice(remaining))
                             };
                             let _ = connection.execute(
-                                "UPDATE gemini_sessions SET error=?3 WHERE conversation_id=?1 AND turn_id=?2 AND status='completed' AND error LIKE ?4",
+                                &format!("UPDATE {table} SET error=?3{updated_at} WHERE conversation_id=?1 AND turn_id=?2 AND status='completed' AND error LIKE ?4"),
                                 params![
                                     self.conversation,
                                     orig_turn,
                                     next_error.as_deref(),
-                                    format!("{BACKGROUND_TOOL_NOTICE_PREFIX}%")
+                                    format!("{}%", self.flavor.background_tool_notice_prefix())
                                 ],
                             );
                         }
@@ -686,7 +782,7 @@ impl Client {
         }
 
         let turn = self.turn_id.lock().map_err(|e| e.to_string())?.clone();
-        let active:bool=connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id=?1 AND turn_id=?2 AND status IN {ACTIVE})"),params![self.conversation,turn],|r|r.get(0)).map_err(|e|e.to_string())?;
+        let active:bool=connection.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE conversation_id=?1 AND turn_id=?2 AND status IN {ACTIVE})"),params![self.conversation,turn],|r|r.get(0)).map_err(|e|e.to_string())?;
         if !active {
             return Ok(());
         }
@@ -699,8 +795,8 @@ impl Client {
                 if !text.is_empty() {
                     *self.message_id.lock().map_err(|e| e.to_string())? = None;
                     let mut item = self.thought_id.lock().map_err(|e| e.to_string())?;
-                    let id = item.get_or_insert_with(|| format!("gemini:thought:{}", uuid::Uuid::new_v4()));
-                    connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'thinking',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text||excluded.text",params![self.conversation,id.as_str(),text]).map_err(|e|e.to_string())?;
+                    let id = item.get_or_insert_with(|| format!("{agent}:thought:{}", uuid::Uuid::new_v4()));
+                    connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'thinking',?3,?4) ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text||excluded.text",params![self.conversation,id.as_str(),text,agent]).map_err(|e|e.to_string())?;
                     let end_chars: Option<u64> = connection
                         .query_row(
                             "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
@@ -713,7 +809,7 @@ impl Client {
                         &logical_cid,
                         id.as_str(),
                         "thinking",
-                        Some("gemini"),
+                        Some(agent),
                         "append",
                         text,
                         end_chars,
@@ -724,8 +820,8 @@ impl Client {
                 *self.thought_id.lock().map_err(|e| e.to_string())? = None;
                 let text = update["content"]["text"].as_str().unwrap_or("");
                 let mut item = self.message_id.lock().map_err(|e| e.to_string())?;
-                let id = item.get_or_insert_with(|| format!("gemini:{}", uuid::Uuid::new_v4()));
-                connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'assistant',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text||excluded.text",params![self.conversation,id.as_str(),text]).map_err(|e|e.to_string())?;
+                let id = item.get_or_insert_with(|| format!("{agent}:{}", uuid::Uuid::new_v4()));
+                connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'assistant',?3,?4) ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=text||excluded.text",params![self.conversation,id.as_str(),text,agent]).map_err(|e|e.to_string())?;
                 let end_chars: Option<u64> = connection
                     .query_row(
                         "SELECT length(text) FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
@@ -738,7 +834,7 @@ impl Client {
                     &logical_cid,
                     id.as_str(),
                     "assistant",
-                    Some("gemini"),
+                    Some(agent),
                     "append",
                     text,
                     end_chars,
@@ -749,7 +845,7 @@ impl Client {
                 *self.thought_id.lock().map_err(|e| e.to_string())? = None;
                 let tool_call_id = update["toolCallId"]
                     .as_str()
-                    .ok_or("Gemini 工具事件缺少标识")?;
+                    .ok_or_else(|| format!("{} 工具事件缺少标识。", self.flavor.display_name()))?;
                 {
                     let mut tools = self.running_tools.lock().map_err(|e| e.to_string())?;
                     if tool_status_is_terminal(update["status"].as_str()) {
@@ -758,7 +854,7 @@ impl Client {
                         tools.insert(tool_call_id.to_owned(), turn.clone());
                     }
                 }
-                let id = format!("gemini:{turn}:{tool_call_id}");
+                let id = format!("{agent}:{turn}:{tool_call_id}");
                 let existing: Option<String> = connection
                     .query_row(
                         "SELECT text FROM codex_messages WHERE conversation_id=?1 AND item_id=?2",
@@ -768,16 +864,16 @@ impl Client {
                     .optional()
                     .map_err(|e| e.to_string())?;
                 let text = merge_tool_update(existing.as_deref(), update)?;
-                connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=excluded.text",params![self.conversation,id.as_str(),&text]).map_err(|e|e.to_string())?;
-                crate::events::emit_delta(&logical_cid, id, "tool", Some("gemini"), "replace", text);
+                connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool',?3,?4) ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=excluded.text",params![self.conversation,id.as_str(),&text,agent]).map_err(|e|e.to_string())?;
+                crate::events::emit_delta(&logical_cid, id, "tool", Some(agent), "replace", text);
             }
             Some("plan") => {
                 *self.message_id.lock().map_err(|e| e.to_string())? = None;
                 *self.thought_id.lock().map_err(|e| e.to_string())? = None;
-                let id = format!("gemini:{turn}:plan");
+                let id = format!("{agent}:{turn}:plan");
                 let text = serde_json::to_string(update).map_err(|e| e.to_string())?;
-                connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool',?3,'gemini') ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=excluded.text",params![self.conversation,id.as_str(),&text]).map_err(|e|e.to_string())?;
-                crate::events::emit_delta(&logical_cid, id, "tool", Some("gemini"), "replace", text);
+                connection.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'tool',?3,?4) ON CONFLICT(conversation_id,item_id) DO UPDATE SET text=excluded.text",params![self.conversation,id.as_str(),&text,agent]).map_err(|e|e.to_string())?;
+                crate::events::emit_delta(&logical_cid, id, "tool", Some(agent), "replace", text);
             }
             _ => {}
         }
@@ -787,7 +883,7 @@ impl Client {
         if previous.is_some()
             && self.capabilities.lock().map_err(|e| e.to_string())?["loadSession"] != true
         {
-            return Err("Gemini 组件未声明会话恢复能力。".into());
+            return Err(format!("{} 组件未声明会话恢复能力。", self.flavor.display_name()));
         }
         let (method, params) = if let Some(id) = previous {
             (
@@ -801,7 +897,7 @@ impl Client {
         let info = self.request(method, params, Duration::from_secs(20))?;
         let id = previous
             .or_else(|| info["sessionId"].as_str())
-            .ok_or("Gemini 未返回会话 ID。")?;
+            .ok_or_else(|| format!("{} 未返回会话 ID。", self.flavor.display_name()))?;
         *self.session_id.lock().map_err(|e| e.to_string())? = id.to_owned();
         Ok(info)
     }
@@ -815,7 +911,10 @@ impl Client {
             let _ = child.kill();
             child.wait().map_err(|e| e.to_string())?;
         }
-        self.disconnect("Gemini 后台已停止，未确认的执行结果未知。");
+        self.disconnect(&format!(
+            "{} 后台已停止，未确认的执行结果未知。",
+            self.flavor.display_name()
+        ));
         Ok(())
     }
     fn disconnect(&self, reason: &str) {
@@ -829,7 +928,8 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let _ = set_status(
+        let _ = set_status_for(
+            self.flavor,
             &Store {
                 path: self.database.clone(),
             },
@@ -862,22 +962,52 @@ impl Drop for Client {
     }
 }
 
-fn models(info: &Value) -> Result<Vec<Value>, String> {
+fn models(flavor: AcpFlavor, info: &Value) -> Result<Vec<Value>, String> {
     let rows = info["models"]["availableModels"]
         .as_array()
-        .ok_or("runtime_version_unsupported：Gemini ACP 未提供实际模型目录。")?;
+        .ok_or_else(|| {
+            format!(
+                "runtime_version_unsupported：{} 未提供实际模型目录。",
+                flavor.acp_label()
+            )
+        })?;
     let mut result = Vec::new();
     for model in rows {
-        let id = model["modelId"].as_str().ok_or("Gemini 模型标识无效")?;
+        let id = model["modelId"]
+            .as_str()
+            .ok_or_else(|| format!("{} 模型标识无效。", flavor.display_name()))?;
         result.push(json!({"model":id,"displayName":model["name"].as_str().unwrap_or(id),"isDefault":info["models"]["currentModelId"]==id}));
     }
     if result.is_empty() {
-        return Err("Gemini 返回的模型目录为空。".into());
+        return Err(format!("{} 返回的模型目录为空。", flavor.display_name()));
     }
     Ok(result)
 }
 pub fn session(store: &Store, conversation: &str) -> Reply {
-    store.connect()?.query_row("SELECT thread_id,turn_id,model,runtime_version,workspace_path,status,error FROM gemini_sessions WHERE conversation_id=?1",[conversation],|r|Ok(json!({"thread_id":r.get::<_,String>(0)?,"turn_id":r.get::<_,Option<String>>(1)?,"model":r.get::<_,String>(2)?,"runtime_version":r.get::<_,String>(3)?,"workspace_path":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"error":r.get::<_,Option<String>>(6)?}))).optional().map(|s|s.unwrap_or(Value::Null)).map_err(|e|e.to_string())
+    session_for(store, conversation, AcpFlavor::GeminiCli)
+}
+pub(crate) fn session_for(store: &Store, conversation: &str, flavor: AcpFlavor) -> Reply {
+    let table = flavor.session_table();
+    store
+        .connect()?
+        .query_row(
+            &format!("SELECT thread_id,turn_id,model,runtime_version,workspace_path,status,error FROM {table} WHERE conversation_id=?1"),
+            [conversation],
+            |r| {
+                Ok(json!({
+                    "thread_id": r.get::<_, String>(0)?,
+                    "turn_id": r.get::<_, Option<String>>(1)?,
+                    "model": r.get::<_, String>(2)?,
+                    "runtime_version": r.get::<_, String>(3)?,
+                    "workspace_path": r.get::<_, String>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "error": r.get::<_, Option<String>>(6)?
+                }))
+            },
+        )
+        .optional()
+        .map(|s| s.unwrap_or(Value::Null))
+        .map_err(|e| e.to_string())
 }
 fn logical_conversation(connection: &rusqlite::Connection, conversation: &str) -> String {
     if !conversation.starts_with("runtime:") {
@@ -892,38 +1022,76 @@ fn logical_conversation(connection: &rusqlite::Connection, conversation: &str) -
         .unwrap_or_else(|_| conversation.to_owned())
 }
 
-fn set_status(
+fn set_status_for(
+    flavor: AcpFlavor,
     store: &Store,
     conversation: &str,
     turn: &str,
     status: &str,
     error: Option<&str>,
 ) -> Result<(), String> {
+    let agent = flavor.agent_id();
+    let table = flavor.session_table();
+    let updated_at = flavor.updated_at_assignment();
     let mut connection = store.connect()?;
     let logical_cid = logical_conversation(&connection, conversation);
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let changed=tx.execute(&format!("UPDATE gemini_sessions SET status=?3,error=?4 WHERE conversation_id=?1 AND turn_id=?2 AND status IN {ACTIVE}"),params![conversation,turn,status,error]).map_err(|e|e.to_string())?;
+    let changed = tx
+        .execute(
+            &format!("UPDATE {table} SET status=?3,error=?4{updated_at} WHERE conversation_id=?1 AND turn_id=?2 AND status IN {ACTIVE}"),
+            params![conversation, turn, status, error],
+        )
+        .map_err(|e| e.to_string())?;
     if changed > 0 && matches!(status, "completed" | "failed" | "interrupted" | "cancelled") {
-        tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'task_end',?3,'gemini')",params![conversation,format!("gemini:end:{turn}"),status]).map_err(|e|e.to_string())?;
+        tx.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'task_end',?3,?4)",
+            params![conversation, format!("{agent}:end:{turn}"), status, agent],
+        )
+        .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     if changed > 0 {
         if matches!(status, "completed" | "failed" | "interrupted" | "cancelled") {
-            crate::git::finish_turn_snapshot(store, conversation, "gemini");
-            crate::notifications::notify_turn_finished(store, conversation, &logical_cid, "gemini", status, error);
+            crate::git::finish_turn_snapshot(store, conversation, agent);
+            crate::notifications::notify_turn_finished(store, conversation, &logical_cid, agent, status, error);
         }
         crate::events::emit_conversation_sync(&logical_cid);
     }
     Ok(())
 }
 pub fn recover(store: &Store) -> Result<(), String> {
-    store.connect()?.execute(&format!("UPDATE gemini_sessions SET status='interrupted',error='应用已重启，上次 Gemini 执行结果未知；请核对后处理。' WHERE status IN {ACTIVE}"),[]).map_err(|e|e.to_string())?;
+    recover_for(store, AcpFlavor::GeminiCli)
+}
+pub(crate) fn recover_for(store: &Store, flavor: AcpFlavor) -> Result<(), String> {
+    let table = flavor.session_table();
+    let updated_at = flavor.updated_at_assignment();
+    let msg = format!(
+        "应用已重启，上次 {} 执行结果未知；请核对后处理。",
+        flavor.display_name()
+    );
+    store
+        .connect()?
+        .execute(
+            &format!("UPDATE {table} SET status='interrupted',error=?1{updated_at} WHERE status IN {ACTIVE}"),
+            [msg],
+        )
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 impl Runtime {
+    pub(crate) fn with_flavor(flavor: AcpFlavor) -> Self {
+        Self {
+            flavor,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn new_antigravity() -> Self {
+        Self::with_flavor(AcpFlavor::Antigravity)
+    }
     fn ensure_reaper(&self) {
         if self.reaper_started.swap(true, Ordering::SeqCst) {
             return;
@@ -956,33 +1124,31 @@ impl Runtime {
                 return Ok(cached.clone());
             }
         }
-        let install = Installation::find()?;
+        let flavor = self.flavor;
+        let label = flavor.display_name();
+        let install = flavor.find_installation()?;
         let root = store
             .path
             .parent()
-            .ok_or("数据目录无效")?
-            .join("runtimes/gemini/inspection");
+            .ok_or("数据目录无效。")?
+            .join(flavor.inspection_subdir());
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let root = crate::storage::canonicalize_path(&root).map_err(|e| e.to_string())?;
-        let client = Client::start(
-            store,
-            &install,
-            root.to_str().ok_or("Gemini 工作目录无效")?,
-            "",
-        )?;
+        let root_str = root
+            .to_str()
+            .ok_or_else(|| format!("{label} 工作目录无效。"))?;
+        let client = Client::start(flavor, store, &install, root_str, "")?;
         let result: Reply = (|| {
             let caps = json!({"resume":client.capabilities.lock().map_err(|e|e.to_string())?["loadSession"]==true,"cancel":true,"approval":true,"tools":true,"workspace_isolation":false});
-            let auth_label = match &install.launch {
-                Launch::Agy(_) => "Antigravity (agy) 原厂登录",
-                Launch::GeminiCli { .. } => "Gemini CLI 原厂登录（模型额度在真实执行时确认）",
-            };
-            match client.metadata(root.to_str().ok_or("Gemini 工作目录无效")?, None) {
+            let auth_label = flavor.auth_label();
+            let runtime_kind = flavor.runtime_kind();
+            match client.metadata(root_str, None) {
                 Ok(info) => {
-                    let models = models(&info)?;
-                    Ok(json!({"version":install.version,"executable":install.executable,"runtime_kind":"gemini-cli-acp","auth":auth_label,"requires_auth":true,"models":models,"sidebar_warning":null,"capabilities":caps}))
+                    let models = models(flavor, &info)?;
+                    Ok(json!({"version":install.version,"executable":install.executable,"runtime_kind":runtime_kind,"auth":auth_label,"requires_auth":true,"models":models,"sidebar_warning":null,"capabilities":caps}))
                 }
                 Err(err) if err.starts_with("authentication_failed") => Ok(
-                    json!({"version":install.version,"executable":install.executable,"runtime_kind":"gemini-cli-acp","auth":Value::Null,"requires_auth":true,"models":[],"sidebar_warning":null,"capabilities":caps}),
+                    json!({"version":install.version,"executable":install.executable,"runtime_kind":runtime_kind,"auth":Value::Null,"requires_auth":true,"models":[],"sidebar_warning":null,"capabilities":caps}),
                 ),
                 Err(err) => Err(err),
             }
@@ -1018,28 +1184,38 @@ impl Runtime {
     ) -> Reply {
         self.ensure_reaper();
         let _operation = self.operation.lock().map_err(|e| e.to_string())?;
+        let flavor = self.flavor;
+        let label = flavor.display_name();
+        let agent = flavor.agent_id();
+        let table = flavor.session_table();
+        let updated_at = flavor.updated_at_assignment();
         if text.trim().is_empty() || text.len() > 100_000 || model.is_empty() {
-            return Err("请选择 Gemini 模型，并填写有效消息。".into());
+            return Err(format!("请选择 {label} 模型，并填写有效消息。"));
         }
         let busy: bool = store
             .connect()?
             .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM gemini_sessions WHERE conversation_id=?1 AND status IN {ACTIVE})"),
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE conversation_id=?1 AND status IN {ACTIVE})"),
                 [conversation],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
         if busy {
-            return Err("当前 Gemini 会话正在执行，请等待或取消。".into());
+            return Err(format!("当前 {label} 会话正在执行，请等待或取消。"));
         }
         let root = crate::storage::canonicalize_path(&PathBuf::from(
             store.conversation_root(conversation)?,
         ))
-        .map_err(|e| format!("Gemini 工作目录不可用：{e}"))?;
-        let root = root.to_str().ok_or("Gemini 工作目录无效")?;
-        let install = Installation::find()?;
-        let previous = session(store, conversation)?;
-        let existing_thread = if role == "assignment" {
+        .map_err(|e| format!("{label} 工作目录不可用：{e}"))?;
+        let root = root
+            .to_str()
+            .ok_or_else(|| format!("{label} 工作目录无效。"))?;
+        let install = flavor.find_installation()?;
+        let mut connection = store.connect()?;
+        let logical_cid = logical_conversation(&connection, conversation);
+        let ephemeral = codex::is_ephemeral_invocation(&logical_cid, role);
+        let previous = session_for(store, conversation, flavor)?;
+        let existing_thread = if ephemeral {
             None
         } else {
             previous["thread_id"]
@@ -1048,21 +1224,31 @@ impl Runtime {
                 .map(str::to_owned)
         };
         if existing_thread.is_some() && previous["workspace_path"] != root {
-            return Err("Gemini 工作目录与历史不一致，未恢复错误会话。".into());
+            return Err(format!("{label} 工作目录与历史不一致，未恢复错误会话。"));
         }
 
         let turn = uuid::Uuid::new_v4().to_string();
         let placeholder_thread = existing_thread
             .clone()
             .unwrap_or_else(|| format!("pending:{turn}"));
-        let mut connection = store.connect()?;
-        let logical_cid = logical_conversation(&connection, conversation);
         let tx = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO gemini_sessions(conversation_id,thread_id,turn_id,model,runtime_version,workspace_path,status) VALUES(?1,?2,?3,?4,?5,?6,'starting') ON CONFLICT(conversation_id) DO UPDATE SET thread_id=excluded.thread_id,turn_id=excluded.turn_id,model=excluded.model,runtime_version=excluded.runtime_version,workspace_path=excluded.workspace_path,status='starting',error=NULL",params![conversation,placeholder_thread,turn,model,install.version,root]).map_err(|e|e.to_string())?;
-        tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,?3,?4,'gemini')",params![conversation,format!("gemini:input:{turn}"),role,text]).map_err(|e|e.to_string())?;
-        tx.execute("INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'task_start','running','gemini')",params![conversation,format!("gemini:start:{turn}")]).map_err(|e|e.to_string())?;
+        tx.execute(
+            &format!("INSERT INTO {table}(conversation_id,thread_id,turn_id,model,runtime_version,workspace_path,status) VALUES(?1,?2,?3,?4,?5,?6,'starting') ON CONFLICT(conversation_id) DO UPDATE SET thread_id=excluded.thread_id,turn_id=excluded.turn_id,model=excluded.model,runtime_version=excluded.runtime_version,workspace_path=excluded.workspace_path,status='starting',error=NULL{updated_at}"),
+            params![conversation, placeholder_thread, turn, model, install.version, root],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,?3,?4,?5)",
+            params![conversation, format!("{agent}:input:{turn}"), role, text, agent],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO codex_messages(conversation_id,item_id,role,text,agent) VALUES(?1,?2,'task_start','running',?3)",
+            params![conversation, format!("{agent}:start:{turn}"), agent],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         crate::events::emit_conversation_sync(&logical_cid);
         drop(_operation);
@@ -1076,22 +1262,22 @@ impl Runtime {
             Some(ctx) => format!("{ctx}\n\n---\n\n{text}"),
             None => text.to_owned(),
         };
-        let role_owned = role.to_owned();
         let root_owned = root.to_owned();
         let turn_bg = turn.clone();
         std::thread::spawn(move || {
             let store = Store { path: db_path };
             let Ok(_operation) = operation_lock.lock() else {
-                let _ = set_status(&store, &conversation_owned, &turn_bg, "failed", Some("Gemini 运行锁不可用。"));
+                let lock_err = format!("{label} 运行锁不可用。");
+                let _ = set_status_for(flavor, &store, &conversation_owned, &turn_bg, "failed", Some(&lock_err));
                 return;
             };
-            let still_starting = session(&store, &conversation_owned)
+            let still_starting = session_for(&store, &conversation_owned, flavor)
                 .ok()
                 .is_some_and(|s| s["turn_id"].as_str() == Some(turn_bg.as_str()) && s["status"] == "starting");
             if !still_starting {
                 return;
             }
-            crate::git::begin_turn_snapshot(&conversation_owned, "gemini", &root_owned);
+            crate::git::begin_turn_snapshot(&conversation_owned, agent, &root_owned);
 
             let launch = (|| -> Result<(Arc<Client>, String, mpsc::Receiver<Reply>), String> {
                 // Reuse the live ACP process when workspace and conversation match.
@@ -1104,7 +1290,7 @@ impl Runtime {
                     c.healthy.load(Ordering::SeqCst)
                         && c.root == root_owned
                         && c.conversation == conversation_owned
-                        && role_owned != "assignment"
+                        && !ephemeral
                         && !c.session_id.lock().map(|s| s.is_empty()).unwrap_or(true)
                 });
 
@@ -1112,7 +1298,7 @@ impl Runtime {
                     let id = client.session_id.lock().map_err(|e| e.to_string())?.clone();
                     if let Some(cached) = client.cached_models.lock().map_err(|e| e.to_string())?.as_ref() {
                         if !cached.iter().any(|item| item["model"] == model_owned) {
-                            return Err("Gemini 实际目录中没有所选模型，未切换到其他模型。".into());
+                            return Err(format!("{label} 实际目录中没有所选模型，未切换到其他模型。"));
                         }
                     }
                     let current = client.current_model.lock().map_err(|e| e.to_string())?.clone();
@@ -1133,17 +1319,17 @@ impl Runtime {
                     {
                         let _ = old.stop();
                     }
-                    let previous_id = if role_owned == "assignment" {
+                    let previous_id = if ephemeral {
                         None
                     } else {
                         existing_thread.as_deref()
                     };
-                    let client = Client::start(&store, &install, &root_owned, &conversation_owned)?;
+                    let client = Client::start(flavor, &store, &install, &root_owned, &conversation_owned)?;
                     let setup = (|| -> Reply {
                         let info = client.metadata(&root_owned, previous_id)?;
-                        let available = models(&info)?;
+                        let available = models(flavor, &info)?;
                         if !available.iter().any(|item| item["model"] == model_owned) {
-                            return Err("Gemini 实际目录中没有所选模型，未切换到其他模型。".into());
+                            return Err(format!("{label} 实际目录中没有所选模型，未切换到其他模型。"));
                         }
                         *client.cached_models.lock().map_err(|e| e.to_string())? = Some(available);
                         let id = client.session_id.lock().map_err(|e| e.to_string())?.clone();
@@ -1162,7 +1348,10 @@ impl Runtime {
                         Ok(json!(id))
                     })();
                     let id = match setup {
-                        Ok(id) => id.as_str().ok_or("Gemini 会话无效")?.to_owned(),
+                        Ok(id) => id
+                            .as_str()
+                            .ok_or_else(|| format!("{label} 会话无效。"))?
+                            .to_owned(),
                         Err(error) => {
                             let _ = client.stop();
                             return Err(error);
@@ -1177,7 +1366,7 @@ impl Runtime {
                 store
                     .connect()?
                     .execute(
-                        "UPDATE gemini_sessions SET thread_id=?3,status='running' WHERE conversation_id=?1 AND turn_id=?2 AND status='starting'",
+                        &format!("UPDATE {table} SET thread_id=?3,status='running'{updated_at} WHERE conversation_id=?1 AND turn_id=?2 AND status='starting'"),
                         params![conversation_owned, turn_bg, id],
                     )
                     .map_err(|e| e.to_string())?;
@@ -1215,7 +1404,7 @@ impl Runtime {
             let (client, _id, receive) = match launch {
                 Ok(parts) => parts,
                 Err(error) => {
-                    let _ = set_status(&store, &conversation_owned, &turn_bg, "failed", Some(&error));
+                    let _ = set_status_for(flavor, &store, &conversation_owned, &turn_bg, "failed", Some(&error));
                     return;
                 }
             };
@@ -1259,7 +1448,7 @@ impl Runtime {
                 Ok(Ok(result)) if result["stopReason"] == "end_turn" => {
                     let pending_bg = client.running_tools_for_turn(&turn_bg);
                     if pending_bg > 0 {
-                        ("completed", Some(background_tools_notice(pending_bg)))
+                        ("completed", Some(flavor.background_tools_notice(pending_bg)))
                     } else {
                         ("completed", None)
                     }
@@ -1268,18 +1457,18 @@ impl Runtime {
                 Ok(Ok(result)) => (
                     "failed",
                     Some(format!(
-                        "Gemini 本轮终态：{}；未标为正常完成。",
+                        "{label} 本轮终态：{}；未标为正常完成。",
                         result["stopReason"]
                     )),
                 ),
                 Ok(Err(error)) => ("failed", Some(error)),
                 Err(mpsc::RecvTimeoutError::Timeout) if stalled => (
                     "interrupted",
-                    Some("Gemini 连续 15 分钟无任何输出，已自动停止当前轮次，请核对文件后继续。".into()),
+                    Some(format!("{label} 连续 15 分钟无任何输出，已自动停止当前轮次，请核对文件后继续。")),
                 ),
                 _ => (
                     "interrupted",
-                    Some("Gemini 执行未得到可确认的完成结果，请核对文件后处理。".into()),
+                    Some(format!("{label} 执行未得到可确认的完成结果，请核对文件后处理。")),
                 ),
             };
             let usage_status = if reason
@@ -1292,8 +1481,8 @@ impl Runtime {
             };
             crate::usage::record(
                 &store.path,
-                "gemini",
-                "gemini",
+                agent,
+                flavor.provider_kind(),
                 &model_owned,
                 &conversation_owned,
                 usage_inp,
@@ -1302,7 +1491,8 @@ impl Runtime {
                 0,
                 usage_status,
             );
-            let _ = set_status(
+            let _ = set_status_for(
+                flavor,
                 &store,
                 &conversation_owned,
                 &turn_bg,
@@ -1325,7 +1515,9 @@ impl Runtime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
-            if status != "completed" {
+            let should_teardown = status != "completed"
+                || (ephemeral && client.running_tools_for_turn(&turn_bg) == 0);
+            if should_teardown {
                 let _ = client.stop();
                 if let Ok(mut map) = client_slots.lock() {
                     if map
@@ -1348,19 +1540,22 @@ impl Runtime {
         Ok(requests.iter().map(|(id,request)|json!({"id":id,"method":"session/request_permission","command":request["params"]["toolCall"]["title"],"reason":serde_json::to_string(&request["params"]["toolCall"]).unwrap_or_default(),"cwd":null})).collect())
     }
     pub fn approve(&self, store: &Store, conversation: &str, id: &str, allow: bool) -> Reply {
+        let label = self.flavor.display_name();
         let slots = self.clients.lock().map_err(|e| e.to_string())?;
         let client = slots
             .get(conversation)
             .filter(|c| c.recording.load(Ordering::SeqCst))
-            .ok_or("Gemini 审批已过期。")?;
+            .ok_or_else(|| format!("{label} 审批已过期。"))?;
         let mut requests = client.approvals.lock().map_err(|e| e.to_string())?;
-        let request = requests.get(id).ok_or("Gemini 审批不存在或已处理。")?;
+        let request = requests
+            .get(id)
+            .ok_or_else(|| format!("{label} 审批不存在或已处理。"))?;
         let outcome = if allow {
             let option = request["params"]["options"]
                 .as_array()
                 .and_then(|items| items.iter().find(|option| option["kind"] == "allow_once"))
                 .and_then(|option| option["optionId"].as_str())
-                .ok_or("Gemini 未提供单次批准选项，未扩大授权。")?;
+                .ok_or_else(|| format!("{label} 未提供单次批准选项，未扩大授权。"))?;
             json!({"outcome":"selected","optionId":option})
         } else {
             json!({"outcome":"cancelled"})
@@ -1368,7 +1563,8 @@ impl Runtime {
         client.write(json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":outcome}}))?;
         requests.remove(id);
         if requests.is_empty() {
-            set_status(
+            set_status_for(
+                self.flavor,
                 store,
                 conversation,
                 &client.turn_id.lock().map_err(|e| e.to_string())?,
@@ -1381,10 +1577,12 @@ impl Runtime {
     pub fn cancel(&self, store: &Store, conversation: &str) -> Reply {
         self.ensure_reaper();
         let _operation = self.operation.lock().map_err(|e| e.to_string())?;
-        let current = session(store, conversation)?;
+        let flavor = self.flavor;
+        let label = flavor.display_name();
+        let current = session_for(store, conversation, flavor)?;
         let current_status = current["status"].as_str().unwrap_or("");
         if !codex::active(current_status) {
-            return Err("当前没有正在执行的 Gemini 任务。".into());
+            return Err(format!("当前没有正在执行的 {label} 任务。"));
         }
         let slots = self.clients.lock().map_err(|e| e.to_string())?;
         let maybe_client = slots.get(conversation).cloned();
@@ -1392,30 +1590,30 @@ impl Runtime {
         let Some(client) = maybe_client else {
             if current_status == "starting" {
                 let turn = current["turn_id"].as_str().unwrap_or("");
-                set_status(store, conversation, turn, "cancelled", None)?;
+                set_status_for(flavor, store, conversation, turn, "cancelled", None)?;
                 return Ok(json!({"cancelled": true}));
             }
-            return Err("Gemini 当前会话进程已断开；不能确认已取消。".into());
+            return Err(format!("{label} 当前会话进程已断开；不能确认已取消。"));
         };
         let turn = client.turn_id.lock().map_err(|e| e.to_string())?.clone();
         if current_status == "starting" && turn.is_empty() {
             let db_turn = current["turn_id"].as_str().unwrap_or("");
-            set_status(store, conversation, db_turn, "cancelled", None)?;
+            set_status_for(flavor, store, conversation, db_turn, "cancelled", None)?;
             return Ok(json!({"cancelled": true}));
         }
-        set_status(store, conversation, &turn, "cancel_requested", None)?;
+        set_status_for(flavor, store, conversation, &turn, "cancel_requested", None)?;
         let id = client.session_id.lock().map_err(|e| e.to_string())?.clone();
         let _ = client
             .write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}));
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
-            && session(store, conversation)?["status"]
+            && session_for(store, conversation, flavor)?["status"]
                 .as_str()
                 .is_some_and(codex::active)
         {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let terminal = session(store, conversation)?["status"].clone();
+        let terminal = session_for(store, conversation, flavor)?["status"].clone();
         client.stop()?;
         if let Ok(mut map) = self.clients.lock() {
             if map
@@ -1430,7 +1628,7 @@ impl Runtime {
         } else if terminal == "completed" {
             Ok(json!({"cancelled":false,"completed":true}))
         } else {
-            Err("Gemini 未确认取消终态，已清理应用管理的进程组；执行结果仍需核对。".into())
+            Err(format!("{label} 未确认取消终态，已清理应用管理的进程组；执行结果仍需核对。"))
         }
     }
     pub fn shutdown(&self) {

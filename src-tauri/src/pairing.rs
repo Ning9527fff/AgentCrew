@@ -19,6 +19,7 @@ use tauri::Manager;
 pub struct Service {
     pub instance: String,
     pub wiki_token: String,
+    pub trae_bridge_token: String,
     pub address: Mutex<Result<String, String>>,
     failures: Mutex<Vec<i64>>,
 }
@@ -27,6 +28,7 @@ impl Default for Service {
         Self {
             instance: uuid::Uuid::new_v4().to_string(),
             wiki_token: secret(),
+            trae_bridge_token: secret(),
             address: Mutex::new(Err("配对服务尚未启动。".into())),
             failures: Mutex::new(Vec::new()),
         }
@@ -80,11 +82,85 @@ struct Server {
     service: Arc<Service>,
     host: String,
 }
-fn headers_ok(state: &Server, headers: &HeaderMap) -> bool {
+pub(crate) fn direct_host_headers_ok(expected_host: &str, headers: &HeaderMap) -> bool {
     !headers.contains_key("origin")
         && !headers.contains_key("forwarded")
         && !headers.contains_key("x-forwarded-for")
-        && headers.get("host").and_then(|v| v.to_str().ok()) == Some(state.host.as_str())
+        && headers.get("host").and_then(|v| v.to_str().ok()) == Some(expected_host)
+}
+
+fn headers_ok(state: &Server, headers: &HeaderMap) -> bool {
+    direct_host_headers_ok(&state.host, headers)
+}
+
+#[derive(Clone)]
+struct TraeBridgeHttpState {
+    store: Arc<Store>,
+    host: String,
+    bridge_token: String,
+}
+
+fn trae_bridge_auth(state: &TraeBridgeHttpState, headers: &HeaderMap) -> Option<Response> {
+    if !direct_host_headers_ok(&state.host, headers) {
+        return Some(error(
+            StatusCode::FORBIDDEN,
+            "request_rejected",
+            "只允许本机直接请求。",
+        ));
+    }
+    let token = headers
+        .get("x-agentcrew-bridge-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if token != Some(state.bridge_token.as_str()) {
+        return Some(error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "缺少或无效的 Trae 本地桥接令牌。",
+        ));
+    }
+    None
+}
+
+async fn local_trae_pending(
+    State(state): State<TraeBridgeHttpState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(rejected) = trae_bridge_auth(&state, &headers) {
+        return rejected;
+    }
+    match crate::trae::pending_bridge_tasks(&state.store) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => error(StatusCode::INTERNAL_SERVER_ERROR, "bridge_failed", &err),
+    }
+}
+
+async fn local_trae_complete(
+    State(state): State<TraeBridgeHttpState>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(rejected) = trae_bridge_auth(&state, &headers) {
+        return rejected;
+    }
+    let Ok(Json(payload)) = body else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request", "请求必须为有效 JSON。");
+    };
+    match crate::trae::complete_bridge_task(&state.store, &payload) {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => error(StatusCode::BAD_REQUEST, "bridge_complete_failed", &err),
+    }
+}
+
+pub(crate) fn trae_bridge_router(store: Store, host: String, bridge_token: String) -> Router {
+    Router::new()
+        .route("/local-bridge/trae/pending", get(local_trae_pending))
+        .route("/local-bridge/trae/complete", post(local_trae_complete))
+        .with_state(TraeBridgeHttpState {
+            store: Arc::new(store),
+            host,
+            bridge_token,
+        })
 }
 
 pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
@@ -98,7 +174,26 @@ pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
     let service = app.state::<Arc<Service>>().inner().clone();
     let base_url = format!("http://{host}");
     *service.address.lock().map_err(|e| e.to_string())? = Ok(base_url.clone());
-    crate::wiki::set_local_http_endpoint(base_url, service.wiki_token.clone());
+    crate::wiki::set_local_http_endpoint(base_url.clone(), service.wiki_token.clone());
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let trae_runtime_file = crate::trae::bridge_runtime_file_path(&data_dir);
+    crate::trae::write_bridge_runtime_file(
+        &trae_runtime_file,
+        &base_url,
+        &service.trae_bridge_token,
+    )?;
+    crate::trae::set_local_bridge_endpoint(
+        base_url,
+        service.trae_bridge_token.clone(),
+        Some(trae_runtime_file),
+    );
+    let bridge_router = trae_bridge_router(
+        Store {
+            path: app.state::<Store>().path.clone(),
+        },
+        host.clone(),
+        service.trae_bridge_token.clone(),
+    );
     let state = Server {
         app: app.clone(),
         service,
@@ -115,6 +210,8 @@ pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
         .route("/local/v2/pairings/{id}", get(status))
         .route("/local-wiki/search", get(local_wiki_search))
         .route("/local-wiki/read", get(local_wiki_read))
+        .with_state(state.clone())
+        .merge(bridge_router)
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found", "接口不存在。") })
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(axum::middleware::from_fn(
@@ -124,8 +221,7 @@ pub fn start(app: &tauri::AppHandle) -> Result<(), String> {
                     Err(_) => error(StatusCode::REQUEST_TIMEOUT, "request_timeout", "请求超时。"),
                 }
             },
-        ))
-        .with_state(state.clone());
+        ));
     tauri::async_runtime::spawn(async move {
         let result = async {
             let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -438,6 +534,22 @@ async fn claim_impl(
             "gemini" => matches!(
                 name.as_str(),
                 "gemini" | "gemini.cmd" | "gemini.ps1" | "gemini.js" | "index.js"
+            ),
+            "claude" => matches!(name.as_str(), "claude" | "claude.exe" | "claude.cmd"),
+            "antigravity" => matches!(
+                name.as_str(),
+                "agy" | "agy.exe" | "agy.cmd" | "antigravity" | "antigravity.exe"
+            ),
+            "trae" => matches!(
+                name.as_str(),
+                "trae-cli"
+                    | "trae-cli.exe"
+                    | "trae-cli.cmd"
+                    | "trae"
+                    | "trae.cmd"
+                    | "trae.exe"
+                    | "trae cn"
+                    | "trae cn.exe"
             ),
             _ => false,
         };
@@ -771,6 +883,9 @@ fn resolve_agent_display_name(
         "gemini" => "Gemini",
         "codex" => "Codex",
         "deepseek" => "DeepSeek",
+        "claude" => "Claude Code",
+        "antigravity" => "Antigravity",
+        "trae" => "Trae",
         other => other,
     };
     let mut stmt = tx.prepare("SELECT display_name FROM agents WHERE registration_state!='revoked'")?;

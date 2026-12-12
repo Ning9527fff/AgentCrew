@@ -39,14 +39,20 @@ export interface DailyUsagePoint {
   deepseekCost: number;
   geminiCost: number;
   claudeCost: number;
+  antigravityCost?: number;
+  traeCost?: number;
   codexTurns: number;
   deepseekTurns: number;
   geminiTurns: number;
   claudeTurns: number;
+  antigravityTurns?: number;
+  traeTurns?: number;
   codexTokens?: number;
   deepseekTokens?: number;
   geminiTokens?: number;
   claudeTokens?: number;
+  antigravityTokens?: number;
+  traeTokens?: number;
 }
 
 export interface ModelUsageRow {

@@ -100,7 +100,7 @@ fn dev_session_applies_dynamic_roles_stays_out_of_project_sessions_and_can_be_ar
     let schema_version: u32 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(schema_version, 38);
+    assert_eq!(schema_version, 39);
     let invalid_id = uuid::Uuid::new_v4().to_string();
     connection
         .execute(

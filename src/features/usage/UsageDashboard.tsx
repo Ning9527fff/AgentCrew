@@ -221,7 +221,7 @@ export default function UsageDashboard({
           <h3 className="usage-section-title">
             <span>各接入 Agent 用量</span>
             <span className="usage-section-sub">
-              Codex 支持实时配额窗口；Gemini / DeepSeek / Claude 统计本机调用与限流状态
+              Codex 支持实时配额窗口；Gemini / DeepSeek / Claude / Antigravity / Trae 统计本机调用与限流状态
             </span>
           </h3>
           <div className={`usage-provider-grid ${embedded ? "usage-provider-grid-embedded" : ""}`}>

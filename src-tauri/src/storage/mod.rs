@@ -115,6 +115,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/036_dev_workflows.sql"),
     include_str!("../../migrations/037_dev_contracts.sql"),
     include_str!("../../migrations/038_multiplayer_relay.sql"),
+    include_str!("../../migrations/039_antigravity_and_trae.sql"),
 ];
 
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -175,6 +176,8 @@ fn cleanup_windows_verbatim_paths(tx: &rusqlite::Transaction<'_>) -> Result<(), 
         ("deepseek_sessions", "workspace_path"),
         ("gemini_sessions", "workspace_path"),
         ("claude_sessions", "workspace_path"),
+        ("antigravity_sessions", "workspace_path"),
+        ("trae_sessions", "workspace_path"),
         ("api_sessions", "workspace_path"),
         ("agent_sessions", "workspace_path"),
         ("group_tasks", "workspace_path"),

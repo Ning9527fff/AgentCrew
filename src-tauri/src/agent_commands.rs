@@ -580,15 +580,32 @@ pub async fn agent_update(
     revoke: bool,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let gate=app.state::<crate::deepseek::ExecutionGate>();
-        let _guard=gate.0.lock().map_err(|e|e.to_string())?;
-        let store=app.state::<Store>();
-        let busy: bool=store.connect()?.query_row("SELECT EXISTS(SELECT 1 FROM group_task_members m JOIN group_tasks t ON t.id=m.task_id WHERE m.agent=?1 AND t.status IN ('running','paused','cancelling')) OR EXISTS(SELECT 1 FROM codex_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM gemini_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM claude_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM api_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping')) OR EXISTS(SELECT 1 FROM deepseek_sessions WHERE status IN ('starting','running','waiting_approval','cancel_requested','stopping'))",[&agent],|r|r.get(0)).map_err(|e|e.to_string())?;
-        if busy {return Err("请先停止相关任务，再停用或移除成员。".into());}
-        store.connect()?.execute("UPDATE agents SET enabled=?2,registration_state=CASE WHEN ?3 THEN 'revoked' ELSE registration_state END,availability=CASE WHEN ?2 THEN 'checking' ELSE 'disabled' END WHERE id=?1",params![agent,enabled && !revoke,revoke]).map_err(|e|e.to_string())?;
+        let gate = app.state::<crate::deepseek::ExecutionGate>();
+        let _guard = gate.0.lock().map_err(|e| e.to_string())?;
+        let store = app.state::<Store>();
+        let connection = store.connect()?;
+        let group_busy: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_task_members m JOIN group_tasks t ON t.id=m.task_id WHERE m.agent=?1 AND t.status IN ('running','paused','cancelling'))",
+                [&agent],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if group_busy || crate::providers::has_any_active_session(&connection)? {
+            return Err("请先停止相关任务，再停用或移除成员。".into());
+        }
+        connection
+            .execute(
+                "UPDATE agents SET enabled=?2,registration_state=CASE WHEN ?3 THEN 'revoked' ELSE registration_state END,availability=CASE WHEN ?2 THEN 'checking' ELSE 'disabled' END WHERE id=?1",
+                params![agent, enabled && !revoke, revoke],
+            )
+            .map_err(|e| e.to_string())?;
+        drop(connection);
         crate::events::emit_agents_sync();
         Ok(())
-    }).await.map_err(|e|e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

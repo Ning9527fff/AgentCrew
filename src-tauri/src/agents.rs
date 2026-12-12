@@ -8,6 +8,8 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("deepseek", "deepseek-harness-sdk"),
     ("gemini", "gemini-cli-acp"),
     ("claude", "claude-code-cli"),
+    ("antigravity", "antigravity-acp"),
+    ("trae", "trae-agent"),
 ];
 
 #[derive(Serialize)]
@@ -167,6 +169,19 @@ pub fn mention_targets(store: &Store, members: &[String]) -> Result<Vec<(String,
                 == 1
             {
                 targets.push((format!("@{}", agent.display_name), id.clone()));
+            }
+            if agent.provider_kind == "antigravity"
+                && agents
+                    .iter()
+                    .filter(|a| {
+                        members.contains(&a.id)
+                            && (a.provider_kind == "antigravity" || a.display_name == "反重力")
+                    })
+                    .count()
+                    == 1
+                && !targets.iter().any(|(label, _)| label == "@反重力")
+            {
+                targets.push(("@反重力".to_owned(), id.clone()));
             }
         }
     }
